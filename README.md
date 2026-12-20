@@ -1,6 +1,6 @@
 # keel-contract
 
-Pure-Keel out-of-core interface contract & Z3-backed `opaque` legal-representation verifier for [Keel](https://github.com/phillui-37/keel-lang).
+Pure-Keel out-of-core interface contract & Z3-backed `opaque` legal-representation verifier for [Keel](https://github.com/keellang/keel-lang).
 
 ## Capabilities
 
@@ -20,7 +20,7 @@ Add to `keel.toml`:
 ```toml
 [dependencies]
 std = { builtin = "std" }
-keel_contract = { git = "https://github.com/phillui-37/keel-contract.git", tag = "v0.1.0" }
+keel_contract = { git = "https://github.com/keellang/keel-contract.git", tag = "v0.1.0" }
 ```
 
 ## Test
