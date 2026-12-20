@@ -1,6 +1,6 @@
 # keel-contract
 
-Pure-Keel out-of-core interface contract & Z3-backed `opaque` legal-representation verifier for [Keel](https://github.com/keellang/keel-lang).
+Pure-Keel out-of-core interface contract & Z3-backed `opaque` legal-representation verifier for [Keel](https://github.com/keellang/keel).
 
 ## Capabilities
 
