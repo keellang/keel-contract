@@ -1,0 +1,694 @@
+package keel_contract version "0.1.0"
+module api_check
+
+import module json as j
+import module dsl
+
+pub record Violation(
+  v_code: String,
+  v_module: String,
+  v_subject: String,
+  v_message: String
+)
+
+pub record ApiCheckReport(
+  ok: Bool,
+  violations: List[Violation],
+  checked_modules: Int,
+  checked_nominals: Int,
+  checked_fns: Int,
+  checked_consts: Int
+)
+
+fn list_contains(xs: List[String], target: String) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len {
+    if xs[i] == target { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn unwrap_param_type_ast(node: j.Json) -> (String, j.Json) / {} {
+  match j.obj_str(node, "mode") {
+    .Some(mode) => match j.obj_get(node, "type") {
+      .Some(inner) => (mode, inner),
+      .None => (mode, node)
+    },
+    .None => ("val", node)
+  }
+}
+
+pub fn match_type_ast(pat: dsl.TypePat, node: j.Json) -> Bool / {} {
+  let (mode, inner) = unwrap_param_type_ast(node)
+  match pat {
+    .Any => true,
+    .ScopedMut(sub) => mode == "scoped_mut" && match_type_ast(sub, inner),
+    .ScopedView(view_name) => {
+      if mode != "scoped_view" { return false }
+      match j.obj_str(inner, "view") {
+        .Some(v) => v == view_name,
+        .None => false
+      }
+    },
+    .FnPat(send_opt) => {
+      if mode == "scoped_fn" {
+        match send_opt { .Some(true) => false, _ => true }
+      } else {
+        match j.obj_str(inner, "kind") {
+          .Some("fn") => match send_opt {
+            .None => true,
+            .Some(expected) => match j.obj_bool(inner, "sendable") {
+              .Some(actual) => actual == expected,
+              .None => false
+            }
+          },
+          _ => false
+        }
+      }
+    },
+    .Prim(name) => {
+      if mode != "val" { return false }
+      match (j.obj_str(inner, "kind"), j.obj_str(inner, "name")) {
+        (.Some("prim"), .Some(n)) => n == name,
+        _ => false
+      }
+    },
+    .Var(name) => {
+      if mode != "val" { return false }
+      match (j.obj_str(inner, "kind"), j.obj_str(inner, "name")) {
+        (.Some("var"), .Some(n)) => n == name,
+        _ => false
+      }
+    },
+    .Builtin(name, arg_pats) => {
+      if mode != "val" { return false }
+      match (j.obj_str(inner, "kind"), j.obj_str(inner, "name"), j.obj_arr(inner, "args")) {
+        (.Some("builtin"), .Some(n), .Some(args)) => {
+          if n != name || args.len != arg_pats.len { return false }
+          let mut i = 0
+          while i < arg_pats.len {
+            if !match_type_ast(arg_pats[i], args[i]) { return false }
+            i = i + 1
+          }
+          true
+        },
+        _ => false
+      }
+    },
+    .Tuple(item_pats) => {
+      if mode != "val" { return false }
+      match (j.obj_str(inner, "kind"), j.obj_arr(inner, "items")) {
+        (.Some("tuple"), .Some(items)) => {
+          if items.len != item_pats.len { return false }
+          let mut i = 0
+          while i < item_pats.len {
+            if !match_type_ast(item_pats[i], items[i]) { return false }
+            i = i + 1
+          }
+          true
+        },
+        _ => false
+      }
+    },
+    .Nominal(name, pkg_opt, mod_opt, arg_pats) => {
+      if mode != "val" { return false }
+      match (j.obj_str(inner, "kind"), j.obj_str(inner, "name")) {
+        (.Some("nominal"), .Some(n)) => {
+          if n != name { return false }
+          match pkg_opt {
+            .Some(exp_pkg) => match j.obj_str(inner, "package") {
+              .Some(act_pkg) => if act_pkg != exp_pkg { return false },
+              .None => return false
+            },
+            .None => unit
+          }
+          match mod_opt {
+            .Some(exp_mod) => match j.obj_str(inner, "module") {
+              .Some(act_mod) => if act_mod != exp_mod { return false },
+              .None => return false
+            },
+            .None => unit
+          }
+          if arg_pats.len > 0 {
+            match j.obj_arr(inner, "args") {
+              .Some(args) => {
+                if args.len != arg_pats.len { return false }
+                let mut i = 0
+                while i < arg_pats.len {
+                  if !match_type_ast(arg_pats[i], args[i]) { return false }
+                  i = i + 1
+                }
+              },
+              .None => return false
+            }
+          }
+          true
+        },
+        _ => false
+      }
+    }
+  }
+}
+
+fn type_ast_contains_dirty(node: j.Json, dirty_prims: List[String]) -> Bool / {} {
+  let (_, inner) = unwrap_param_type_ast(node)
+  match j.obj_str(inner, "kind") {
+    .Some("prim") => match j.obj_str(inner, "name") {
+      .Some(n) => list_contains(dirty_prims, n),
+      .None => false
+    },
+    .Some("builtin") => match j.obj_arr(inner, "args") {
+      .Some(args) => {
+        let mut i = 0
+        while i < args.len {
+          if type_ast_contains_dirty(args[i], dirty_prims) { return true }
+          i = i + 1
+        }
+        false
+      },
+      .None => false
+    },
+    .Some("tuple") => match j.obj_arr(inner, "items") {
+      .Some(items) => {
+        let mut i = 0
+        while i < items.len {
+          if type_ast_contains_dirty(items[i], dirty_prims) { return true }
+          i = i + 1
+        }
+        false
+      },
+      .None => false
+    },
+    _ => false
+  }
+}
+
+fn type_ast_returns_opaque(node: j.Json, opaque_names: Set[String]) -> Bool / {} {
+  let (_, inner) = unwrap_param_type_ast(node)
+  match j.obj_str(inner, "kind") {
+    .Some("nominal") => match j.obj_str(inner, "name") {
+      .Some(n) => opaque_names.contains(n),
+      .None => false
+    },
+    .Some("builtin") => match (j.obj_str(inner, "name"), j.obj_arr(inner, "args")) {
+      (.Some("Result"), .Some(args)) => args.len >= 1 && type_ast_returns_opaque(args[0], opaque_names),
+      (.Some("Option"), .Some(args)) => args.len >= 1 && type_ast_returns_opaque(args[0], opaque_names),
+      (.Some("List"), .Some(args)) => args.len >= 1 && type_ast_returns_opaque(args[0], opaque_names),
+      _ => false
+    },
+    _ => false
+  }
+}
+
+fn check_nominal_contract(mod_name: String, nc: dsl.NominalContract, actual: j.Json,
+    out: MutList[Violation]) -> Unit / Mut {
+  match j.obj_str(actual, "kind") {
+    .Some(k) => if k != nc.nc_kind {
+      out.push(Violation("E_CONTRACT_NOMINAL_KIND", mod_name, nc.nc_name,
+        "expected nominal kind '${nc.nc_kind}', got '${k}'"))
+    },
+    .None => out.push(Violation("E_CONTRACT_NOMINAL_KIND", mod_name, nc.nc_name, "missing nominal kind"))
+  }
+  match j.obj_bool(actual, "opaque") {
+    .Some(op) => if op != nc.nc_opaque {
+      out.push(Violation("E_CONTRACT_OPAQUE", mod_name, nc.nc_name,
+        "expected opaque=${nc.nc_opaque.to_string()}, got opaque=${op.to_string()}"))
+    },
+    .None => out.push(Violation("E_CONTRACT_OPAQUE", mod_name, nc.nc_name, "missing opaque flag"))
+  }
+  match nc.nc_is_data {
+    .Some(exp) => match j.obj_bool(actual, "is_data") {
+      .Some(act) => if act != exp {
+        out.push(Violation("E_CONTRACT_CAP_DATA", mod_name, nc.nc_name,
+          "expected is_data=${exp.to_string()}, got is_data=${act.to_string()}"))
+      },
+      .None => out.push(Violation("E_CONTRACT_CAP_DATA", mod_name, nc.nc_name, "missing is_data summary"))
+    },
+    .None => unit
+  }
+  match nc.nc_is_sendable {
+    .Some(exp) => match j.obj_bool(actual, "is_sendable") {
+      .Some(act) => if act != exp {
+        out.push(Violation("E_CONTRACT_CAP_SENDABLE", mod_name, nc.nc_name,
+          "expected is_sendable=${exp.to_string()}, got is_sendable=${act.to_string()}"))
+      },
+      .None => out.push(Violation("E_CONTRACT_CAP_SENDABLE", mod_name, nc.nc_name, "missing is_sendable summary"))
+    },
+    .None => unit
+  }
+  match nc.nc_structural_eq {
+    .Some(exp) => match j.obj_bool(actual, "structural_eq") {
+      .Some(act) => if act != exp {
+        out.push(Violation("E_CONTRACT_STRUCTURAL_EQ", mod_name, nc.nc_name,
+          "expected structural_eq=${exp.to_string()}, got structural_eq=${act.to_string()}"))
+      },
+      .None => out.push(Violation("E_CONTRACT_STRUCTURAL_EQ", mod_name, nc.nc_name, "missing structural_eq summary"))
+    },
+    .None => unit
+  }
+}
+
+fn check_fn_contract(mod_name: String, fc: dsl.FnContract, actual: j.Json,
+    out: MutList[Violation]) -> Unit / Mut {
+  // Effect-row upper bound check: actual_effects subseteq fc_max_effects
+  match j.obj_arr(actual, "effects") {
+    .Some(effs) => {
+      let mut i = 0
+      while i < effs.len {
+        match j.as_str(effs[i]) {
+          .Some(e) => if !list_contains(fc.fc_max_effects, e) {
+            out.push(Violation("E_CONTRACT_EFFECT_BOUND", mod_name, fc.fc_name,
+              "function declares effect '${e}' exceeding contract upper bound [${fc.fc_max_effects.join(", ")}]"))
+          },
+          .None => unit
+        }
+        i = i + 1
+      }
+    },
+    .None => out.push(Violation("E_CONTRACT_EFFECT_BOUND", mod_name, fc.fc_name, "missing effects array"))
+  }
+  // Unsafe declaration check
+  match j.obj_bool(actual, "unsafe") {
+    .Some(true) => if !fc.fc_allow_unsafe {
+      out.push(Violation("E_CONTRACT_UNSAFE_FN", mod_name, fc.fc_name,
+        "public function is declared 'unsafe' but contract forbids unsafe"))
+    },
+    _ => unit
+  }
+  // Parameter type AST matchers (val parameters only)
+  match fc.fc_params {
+    .Some(exp_params) => {
+      let val_params: List[j.Json] = match j.obj_arr(actual, "params") {
+        .Some(ps) => List[j.Json].build { vp =>
+          let mut i = 0
+          while i < ps.len {
+            match j.obj_str(ps[i], "kind") {
+              .Some("val") => vp.push(ps[i]),
+              _ => unit
+            }
+            i = i + 1
+          }
+        },
+        .None => []
+      }
+      if val_params.len != exp_params.len {
+        out.push(Violation("E_CONTRACT_PARAM_ARITY", mod_name, fc.fc_name,
+          "expected ${exp_params.len} value parameter(s), got ${val_params.len}"))
+      } else {
+        let mut i = 0
+        while i < exp_params.len {
+          match j.obj_get(val_params[i], "type_ast") {
+            .Some(ast_node) => if !match_type_ast(exp_params[i], ast_node) {
+              let disp = match j.obj_str(val_params[i], "type") { .Some(s) => s, .None => "<unknown>" }
+              out.push(Violation("E_CONTRACT_PARAM_TYPE", mod_name, fc.fc_name,
+                "parameter #${i} type '${disp}' does not match contract TypePat"))
+            },
+            .None => out.push(Violation("E_CONTRACT_PARAM_TYPE", mod_name, fc.fc_name,
+              "parameter #${i} missing structured type_ast"))
+          }
+          i = i + 1
+        }
+      }
+    },
+    .None => unit
+  }
+  // Return type AST matcher
+  match fc.fc_ret {
+    .Some(exp_ret) => match j.obj_get(actual, "ret_ast") {
+      .Some(ret_node) => if !match_type_ast(exp_ret, ret_node) {
+        let disp = match j.obj_str(actual, "ret") { .Some(s) => s, .None => "<unknown>" }
+        out.push(Violation("E_CONTRACT_RET_TYPE", mod_name, fc.fc_name,
+          "return type '${disp}' does not match contract TypePat"))
+      },
+      .None => out.push(Violation("E_CONTRACT_RET_TYPE", mod_name, fc.fc_name, "missing structured ret_ast"))
+    },
+    .None => unit
+  }
+}
+
+fn check_dirty_boundary(mod_name: String, policy: dsl.DirtyBoundaryPolicy,
+    actual_fns: List[j.Json], opaque_names: Set[String], out: MutList[Violation]) -> Unit / Mut {
+  let mut i = 0
+  while i < actual_fns.len {
+    let f = actual_fns[i]
+    let fname = match j.obj_str(f, "name") { .Some(n) => n, .None => "<anon>" }
+    if !list_contains(policy.db_allowed_bypass_fns, fname) {
+      let mut has_dirty_param = false
+      match j.obj_arr(f, "params") {
+        .Some(ps) => {
+          let mut pi = 0
+          while pi < ps.len {
+            match j.obj_get(ps[pi], "type_ast") {
+              .Some(ast_node) => if type_ast_contains_dirty(ast_node, policy.db_dirty_prims) {
+                has_dirty_param = true
+              },
+              .None => unit
+            }
+            pi = pi + 1
+          }
+        },
+        .None => unit
+      }
+      if has_dirty_param {
+        if !list_contains(policy.db_allowed_ingress_fns, fname) {
+          out.push(Violation("E_CONTRACT_DIRTY_BOUNDARY", mod_name, fname,
+            "public function accepts raw dirty input (${policy.db_dirty_prims.join("/")}) outside allowed ingress smart constructors"))
+        } else if policy.db_require_opaque_return {
+          let returns_opaque = match j.obj_get(f, "ret_ast") {
+            .Some(ret_node) => type_ast_returns_opaque(ret_node, opaque_names),
+            .None => false
+          }
+          if !returns_opaque {
+            out.push(Violation("E_CONTRACT_DIRTY_RETURN", mod_name, fname,
+              "ingress smart constructor must return a declared opaque nominal (or Result/Option/List of one)"))
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+}
+
+fn check_unsafe_reachability(mod_name: String, budget: dsl.UnsafeBudget,
+    mod_json: j.Json, all_mods: List[j.Json], out: MutList[Violation]) -> Unit / Mut {
+  // Collect global unsafe owners + call graph edges across all modules
+  let unsafe_owners = MutSet[String].new()
+  let direct_edges = MutMap[String, List[String]].new()
+  let unknown_srcs = MutSet[String].new()
+  let mut mod_unsafe_count = 0
+
+  let mut mi = 0
+  while mi < all_mods.len {
+    let mj = all_mods[mi]
+    let is_this_mod = match j.obj_str(mj, "module") { .Some(n) => n == mod_name, .None => false }
+    match j.obj_arr(mj, "unsafe_inventory") {
+      .Some(sites) => {
+        if is_this_mod { mod_unsafe_count = sites.len }
+        let mut si = 0
+        while si < sites.len {
+          match j.obj_str(sites[si], "owner") {
+            .Some(ow) => ignore(unsafe_owners.insert(ow)),
+            .None => unit
+          }
+          si = si + 1
+        }
+      },
+      .None => unit
+    }
+    match j.obj_arr(mj, "call_graph") {
+      .Some(edges) => {
+        let mut ei = 0
+        while ei < edges.len {
+          let e = edges[ei]
+          match j.obj_str(e, "src") {
+            .Some(src) => {
+              match j.obj_bool(e, "unknown_reachability") {
+                .Some(true) => ignore(unknown_srcs.insert(src)),
+                _ => unit
+              }
+              match j.obj_str(e, "dst") {
+                .Some(dst) => {
+                  let prev: List[String] = match direct_edges.get(src) { .Some(xs) => xs, .None => [] }
+                  let next = List[String].build { b =>
+                    prev.for_each(x => b.push(x))
+                    b.push(dst)
+                  }
+                  ignore(direct_edges.insert(src, next))
+                },
+                .None => unit
+              }
+            },
+            .None => unit
+          }
+          ei = ei + 1
+        }
+      },
+      .None => unit
+    }
+    mi = mi + 1
+  }
+
+  if mod_unsafe_count > budget.ub_max_sites {
+    out.push(Violation("E_CONTRACT_UNSAFE_BUDGET", mod_name, mod_name,
+      "module has ${mod_unsafe_count} unsafe site(s), exceeding budget max_sites=${budget.ub_max_sites}"))
+  }
+
+  // BFS transitive reachability from each public function in this module
+  let pub_fns: List[j.Json] = match j.obj_get(mod_json, "public_api") {
+    .Some(pa) => match j.obj_arr(pa, "functions") { .Some(xs) => xs, .None => [] },
+    .None => []
+  }
+  let mut fi = 0
+  while fi < pub_fns.len {
+    let f = pub_fns[fi]
+    let fname = match j.obj_str(f, "name") { .Some(n) => n, .None => "" }
+    let fkey = match j.obj_str(f, "key") { .Some(k) => k, .None => fname }
+    if !list_contains(budget.ub_allowed_fns, fname) && !list_contains(budget.ub_allowed_fns, fkey) {
+      let visited = MutSet[String].new()
+      let queue = MutList[String].new()
+      ignore(visited.insert(fkey))
+      queue.push(fkey)
+      let mut qi = 0
+      let mut hit_unsafe: Option[String] = .None
+      let mut hit_unknown: Option[String] = .None
+      while qi < queue.len {
+        let cur = queue[qi]
+        qi = qi + 1
+        if unsafe_owners.contains(cur) {
+          match hit_unsafe { .None => hit_unsafe = .Some(cur), .Some(_) => unit }
+        }
+        if unknown_srcs.contains(cur) {
+          match hit_unknown { .None => hit_unknown = .Some(cur), .Some(_) => unit }
+        }
+        match direct_edges.get(cur) {
+          .Some(nexts) => {
+            let mut ni = 0
+            while ni < nexts.len {
+              let dst = nexts[ni]
+              if !visited.contains(dst) {
+                ignore(visited.insert(dst))
+                queue.push(dst)
+              }
+              ni = ni + 1
+            }
+          },
+          .None => unit
+        }
+      }
+      match hit_unsafe {
+        .Some(target) => out.push(Violation("E_CONTRACT_UNSAFE_REACHABLE", mod_name, fname,
+          "public export '${fname}' transitively reaches unsafe site in '${target}'")),
+        .None => unit
+      }
+      if budget.ub_forbid_unknown_reachability {
+        match hit_unknown {
+          .Some(src) => out.push(Violation("E_CONTRACT_UNKNOWN_REACHABILITY", mod_name, fname,
+            "public export '${fname}' reaches indirect/witness call with unknown_reachability at '${src}'")),
+          .None => unit
+        }
+      }
+    }
+    fi = fi + 1
+  }
+}
+
+pub fn verify_api(spec: dsl.ContractSpec, api_json_text: String) -> Result[ApiCheckReport, String] / Mut {
+  let root = j.parse(api_json_text)?
+  match j.obj_str(root, "schema") {
+    .Some("keel.api.v1") => unit,
+    .Some(other) => return .Err("unsupported API JSON schema '${other}' (expected 'keel.api.v1')"),
+    .None => return .Err("missing 'schema' field in API JSON")
+  }
+  let all_mods = match j.obj_arr(root, "modules") {
+    .Some(ms) => ms,
+    .None => return .Err("missing 'modules' array in API JSON")
+  }
+
+  let mod_map = MutMap[String, j.Json].new()
+  let mut i = 0
+  while i < all_mods.len {
+    let mj = all_mods[i]
+    let pkg = match j.obj_str(mj, "package") { .Some(p) => p, .None => "" }
+    let mname = match j.obj_str(mj, "module") { .Some(m) => m, .None => "" }
+    if spec.cs_package == "" || pkg == spec.cs_package {
+      ignore(mod_map.insert(mname, mj))
+    }
+    i = i + 1
+  }
+
+  let violations = MutList[Violation].new()
+  let mut checked_modules = 0
+  let mut checked_nominals = 0
+  let mut checked_fns = 0
+  let mut checked_consts = 0
+
+  let mut mi = 0
+  while mi < spec.cs_modules.len {
+    let mc = spec.cs_modules[mi]
+    checked_modules = checked_modules + 1
+    match mod_map.get(mc.mc_module) {
+      .None => violations.push(Violation("E_CONTRACT_MISSING_MODULE", mc.mc_module, mc.mc_module,
+        "declared module '${mc.mc_module}' not found in package '${spec.cs_package}'")),
+      .Some(mj) => {
+        let pa = match j.obj_get(mj, "public_api") {
+          .Some(v) => v,
+          .None => {
+            violations.push(Violation("E_CONTRACT_MISSING_API", mc.mc_module, mc.mc_module, "missing public_api object"))
+            mi = mi + 1
+            continue
+          }
+        }
+
+        // Index actual nominals, functions, consts
+        let act_noms = MutMap[String, j.Json].new()
+        let opaque_names = MutSet[String].new()
+        let nom_list: List[j.Json] = match j.obj_arr(pa, "nominals") { .Some(xs) => xs, .None => [] }
+        let mut ni = 0
+        while ni < nom_list.len {
+          match j.obj_str(nom_list[ni], "name") {
+            .Some(n) => {
+              ignore(act_noms.insert(n, nom_list[ni]))
+              match j.obj_bool(nom_list[ni], "opaque") {
+                .Some(true) => ignore(opaque_names.insert(n)),
+                _ => unit
+              }
+            },
+            .None => unit
+          }
+          ni = ni + 1
+        }
+
+        let act_fns = MutMap[String, j.Json].new()
+        let fn_list: List[j.Json] = match j.obj_arr(pa, "functions") { .Some(xs) => xs, .None => [] }
+        let mut fi = 0
+        while fi < fn_list.len {
+          match j.obj_str(fn_list[fi], "name") {
+            .Some(n) => ignore(act_fns.insert(n, fn_list[fi])),
+            .None => unit
+          }
+          fi = fi + 1
+        }
+
+        let act_consts = MutMap[String, j.Json].new()
+        let const_list: List[j.Json] = match j.obj_arr(pa, "consts") { .Some(xs) => xs, .None => [] }
+        let mut ci = 0
+        while ci < const_list.len {
+          match j.obj_str(const_list[ci], "name") {
+            .Some(n) => ignore(act_consts.insert(n, const_list[ci])),
+            .None => unit
+          }
+          ci = ci + 1
+        }
+
+        // Verify declared nominals
+        let decl_noms = MutSet[String].new()
+        ni = 0
+        while ni < mc.mc_nominals.len {
+          let nc = mc.mc_nominals[ni]
+          ignore(decl_noms.insert(nc.nc_name))
+          checked_nominals = checked_nominals + 1
+          match act_noms.get(nc.nc_name) {
+            .None => violations.push(Violation("E_CONTRACT_MISSING_NOMINAL", mc.mc_module, nc.nc_name,
+              "declared public nominal '${nc.nc_name}' is missing")),
+            .Some(actual) => check_nominal_contract(mc.mc_module, nc, actual, violations)
+          }
+          ni = ni + 1
+        }
+
+        // Verify declared functions
+        let decl_fns = MutSet[String].new()
+        fi = 0
+        while fi < mc.mc_fns.len {
+          let fc = mc.mc_fns[fi]
+          ignore(decl_fns.insert(fc.fc_name))
+          checked_fns = checked_fns + 1
+          match act_fns.get(fc.fc_name) {
+            .None => violations.push(Violation("E_CONTRACT_MISSING_FN", mc.mc_module, fc.fc_name,
+              "declared public function '${fc.fc_name}' is missing")),
+            .Some(actual) => check_fn_contract(mc.mc_module, fc, actual, violations)
+          }
+          fi = fi + 1
+        }
+
+        // Verify declared consts
+        ci = 0
+        while ci < mc.mc_consts.len {
+          let cc = mc.mc_consts[ci]
+          checked_consts = checked_consts + 1
+          match act_consts.get(cc.cc_name) {
+            .None => violations.push(Violation("E_CONTRACT_MISSING_CONST", mc.mc_module, cc.cc_name,
+              "declared public const '${cc.cc_name}' is missing")),
+            .Some(actual) => match j.obj_get(actual, "type_ast") {
+              .Some(ast_node) => if !match_type_ast(cc.cc_type, ast_node) {
+                violations.push(Violation("E_CONTRACT_CONST_TYPE", mc.mc_module, cc.cc_name,
+                  "public const '${cc.cc_name}' type does not match contract TypePat"))
+              },
+              .None => violations.push(Violation("E_CONTRACT_CONST_TYPE", mc.mc_module, cc.cc_name,
+                "const missing structured type_ast"))
+            }
+          }
+          ci = ci + 1
+        }
+
+        // Closed surface check (forbid undeclared public exports)
+        if mc.mc_forbid_extra_exports {
+          ni = 0
+          while ni < nom_list.len {
+            match j.obj_str(nom_list[ni], "name") {
+              .Some(n) => if !decl_noms.contains(n) {
+                violations.push(Violation("E_CONTRACT_EXTRA_NOMINAL", mc.mc_module, n,
+                  "undeclared public nominal '${n}' exported from closed surface"))
+              },
+              .None => unit
+            }
+            ni = ni + 1
+          }
+          fi = 0
+          while fi < fn_list.len {
+            match j.obj_str(fn_list[fi], "name") {
+              .Some(n) => if !decl_fns.contains(n) {
+                violations.push(Violation("E_CONTRACT_EXTRA_FN", mc.mc_module, n,
+                  "undeclared public function '${n}' exported from closed surface"))
+              },
+              .None => unit
+            }
+            fi = fi + 1
+          }
+        }
+
+        // Dirty-boundary ingress discipline
+        match mc.mc_dirty_policy {
+          .Some(policy) => check_dirty_boundary(mc.mc_module, policy, fn_list, opaque_names.snapshot(), violations),
+          .None => unit
+        }
+
+        // Unsafe call-graph reachability budget
+        match mc.mc_unsafe_budget {
+          .Some(budget) => check_unsafe_reachability(mc.mc_module, budget, mj, all_mods, violations),
+          .None => unit
+        }
+      }
+    }
+    mi = mi + 1
+  }
+
+  let vs = violations.snapshot()
+  .Ok(ApiCheckReport(vs.len == 0, vs, checked_modules, checked_nominals, checked_fns, checked_consts))
+}
+
+pub fn format_report(r: ApiCheckReport) -> String / {} {
+  if r.ok {
+    return "[OK] keel_contract API check passed (${r.checked_modules} module(s), ${r.checked_nominals} nominal(s), ${r.checked_fns} fn(s), ${r.checked_consts} const(s))"
+  }
+  let lines = List[String].build { out =>
+    out.push("[FAIL] keel_contract API check found ${r.violations.len} violation(s):")
+    let mut i = 0
+    while i < r.violations.len {
+      let v = r.violations[i]
+      out.push("  - ${v.v_code} [${v.v_module}::${v.v_subject}]: ${v.v_message}")
+      i = i + 1
+    }
+  }
+  lines.join("\n")
+}

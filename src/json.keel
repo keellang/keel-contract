@@ -1,0 +1,459 @@
+package keel_contract version "0.1.0"
+module json
+
+pub enum Json {
+  Null,
+  Bool(v: Bool),
+  Int(v: Int),
+  Float(v: Float),
+  Str(v: String),
+  Arr(items: List[Json]),
+  Obj(fields: Map[String, Json])
+}
+
+pub fn obj(entries: List[(String, Json)]) -> Json / {} {
+  let m = Map[String, Json].build { mb =>
+    let mut i = 0
+    while i < entries.len {
+      ignore(mb.insert(entries[i].0, entries[i].1))
+      i = i + 1
+    }
+  }
+  Json.Obj(m)
+}
+
+pub fn arr(items: List[Json]) -> Json / {} = Json.Arr(items)
+
+pub fn obj_get(j: Json, key: String) -> Option[Json] / {} = match j {
+  .Obj(fields) => fields.get(key),
+  _ => .None
+}
+
+pub fn obj_str(j: Json, key: String) -> Option[String] / {} = match obj_get(j, key) {
+  .Some(.Str(s)) => .Some(s),
+  _ => .None
+}
+
+pub fn obj_int(j: Json, key: String) -> Option[Int] / {} = match obj_get(j, key) {
+  .Some(.Int(n)) => .Some(n),
+  _ => .None
+}
+
+pub fn obj_bool(j: Json, key: String) -> Option[Bool] / {} = match obj_get(j, key) {
+  .Some(.Bool(b)) => .Some(b),
+  _ => .None
+}
+
+pub fn obj_arr(j: Json, key: String) -> Option[List[Json]] / {} = match obj_get(j, key) {
+  .Some(.Arr(xs)) => .Some(xs),
+  _ => .None
+}
+
+pub fn as_str(j: Json) -> Option[String] / {} = match j {
+  .Str(s) => .Some(s),
+  _ => .None
+}
+
+pub fn as_int(j: Json) -> Option[Int] / {} = match j {
+  .Int(n) => .Some(n),
+  _ => .None
+}
+
+pub fn as_bool(j: Json) -> Option[Bool] / {} = match j {
+  .Bool(b) => .Some(b),
+  _ => .None
+}
+
+pub fn as_arr(j: Json) -> Option[List[Json]] / {} = match j {
+  .Arr(xs) => .Some(xs),
+  _ => .None
+}
+
+fn hex_digit(n: Int) -> Int / {} = if n < 10 { 48 + n } else { 87 + n }
+
+fn push_escaped_str(b: scoped mut Bytes, s: String) -> Unit / {} {
+  b.push_byte(34)
+  let raw = s.bytes()
+  let mut i = 0
+  while i < raw.len {
+    let c = raw[i]
+    if c == 34 { b.push_string("\\\"") }
+    else if c == 92 { b.push_string("\\\\") }
+    else if c == 8 { b.push_string("\\b") }
+    else if c == 12 { b.push_string("\\f") }
+    else if c == 10 { b.push_string("\\n") }
+    else if c == 13 { b.push_string("\\r") }
+    else if c == 9 { b.push_string("\\t") }
+    else if c < 32 {
+      b.push_string("\\u00")
+      b.push_byte(hex_digit((c >>> 4) & 15))
+      b.push_byte(hex_digit(c & 15))
+    } else {
+      b.push_byte(c)
+    }
+    i = i + 1
+  }
+  b.push_byte(34)
+}
+
+fn write_json(b: scoped mut Bytes, v: Json) -> Unit / {} {
+  match v {
+    .Null => b.push_string("null"),
+    .Bool(x) => b.push_string(if x { "true" } else { "false" }),
+    .Int(n) => b.push_string(n.to_string()),
+    .Float(f) => b.push_string(if f - f != 0.0 { "null" } else { f.to_string() }),
+    .Str(s) => push_escaped_str(b, s),
+    .Arr(items) => {
+      b.push_byte(91)
+      let mut i = 0
+      while i < items.len {
+        if i > 0 { b.push_byte(44) }
+        write_json(b, items[i])
+        i = i + 1
+      }
+      b.push_byte(93)
+    },
+    .Obj(fields) => {
+      b.push_byte(123)
+      let entries = fields.entries()
+      let mut i = 0
+      while i < entries.len {
+        if i > 0 { b.push_byte(44) }
+        push_escaped_str(b, entries[i].0)
+        b.push_byte(58)
+        write_json(b, entries[i].1)
+        i = i + 1
+      }
+      b.push_byte(125)
+    }
+  }
+}
+
+pub fn stringify(v: Json) -> String / {} {
+  let out = Bytes.build { b => write_json(b, v) }
+  match out.to_string() {
+    .Ok(s) => s,
+    .Err(e) => panic("json stringify UTF-8 error: ${e}")
+  }
+}
+
+/* ============================================================================
+ * RFC 8259 JSON Parser (pure, bounded nesting depth)
+ * ============================================================================ */
+
+const MAX_DEPTH: Int = 128
+
+fn skip_ws(raw: Bytes, start: Int) -> Int / {} {
+  let mut i = start
+  while i < raw.len {
+    let c = raw[i]
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i = i + 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+fn hex_val(b: Int) -> Option[Int] / {} {
+  if b >= 48 && b <= 57 { .Some(b - 48) }
+  else if b >= 65 && b <= 70 { .Some(b - 55) }
+  else if b >= 97 && b <= 102 { .Some(b - 87) }
+  else { .None }
+}
+
+fn parse_hex4(raw: Bytes, pos: Int) -> Option[Int] / {} {
+  if pos + 4 > raw.len { return .None }
+  let d0 = match hex_val(raw[pos]) { .Some(v) => v, .None => return .None }
+  let d1 = match hex_val(raw[pos + 1]) { .Some(v) => v, .None => return .None }
+  let d2 = match hex_val(raw[pos + 2]) { .Some(v) => v, .None => return .None }
+  let d3 = match hex_val(raw[pos + 3]) { .Some(v) => v, .None => return .None }
+  .Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+fn push_utf8(out: scoped mut Bytes, cp: Int) -> Unit / {} {
+  if cp <= 127 {
+    out.push_byte(cp)
+  } else if cp <= 2047 {
+    out.push_byte(192 | (cp >>> 6))
+    out.push_byte(128 | (cp & 63))
+  } else if cp <= 65535 {
+    out.push_byte(224 | (cp >>> 12))
+    out.push_byte(128 | ((cp >>> 6) & 63))
+    out.push_byte(128 | (cp & 63))
+  } else {
+    out.push_byte(240 | (cp >>> 18))
+    out.push_byte(128 | ((cp >>> 12) & 63))
+    out.push_byte(128 | ((cp >>> 6) & 63))
+    out.push_byte(128 | (cp & 63))
+  }
+}
+
+fn parse_string(raw: Bytes, start: Int) -> Result[(String, Int), String] / {} {
+  if start >= raw.len || raw[start] != 34 {
+    return .Err("expected '\"' at byte ${start}")
+  }
+  let mut i = start + 1
+  let mut err: Option[String] = .None
+  let buf = Bytes.build { out =>
+    while i < raw.len {
+      let c = raw[i]
+      if c == 34 {
+        i = i + 1
+        break
+      } else if c == 92 {
+        i = i + 1
+        if i >= raw.len {
+          err = .Some("unterminated escape at byte ${i}")
+          break
+        }
+        let esc = raw[i]
+        i = i + 1
+        if esc == 34 { out.push_byte(34) }
+        else if esc == 92 { out.push_byte(92) }
+        else if esc == 47 { out.push_byte(47) }
+        else if esc == 98 { out.push_byte(8) }
+        else if esc == 102 { out.push_byte(12) }
+        else if esc == 110 { out.push_byte(10) }
+        else if esc == 114 { out.push_byte(13) }
+        else if esc == 116 { out.push_byte(9) }
+        else if esc == 117 {
+          match parse_hex4(raw, i) {
+            .None => {
+              err = .Some("invalid \\uXXXX escape at byte ${i}")
+              break
+            },
+            .Some(u1) => {
+              i = i + 4
+              if u1 >= 55296 && u1 <= 56319 {
+                if i + 6 <= raw.len && raw[i] == 92 && raw[i + 1] == 117 {
+                  match parse_hex4(raw, i + 2) {
+                    .Some(u2) => if u2 >= 56320 && u2 <= 57343 {
+                      i = i + 6
+                      let cp = 65536 + ((u1 - 55296) << 10) + (u2 - 56320)
+                      push_utf8(out, cp)
+                    } else {
+                      err = .Some("invalid low surrogate at byte ${i}")
+                      break
+                    },
+                    .None => {
+                      err = .Some("invalid surrogate escape at byte ${i}")
+                      break
+                    }
+                  }
+                } else {
+                  err = .Some("unpaired high surrogate at byte ${i}")
+                  break
+                }
+              } else if u1 >= 56320 && u1 <= 57343 {
+                err = .Some("unpaired low surrogate at byte ${i}")
+                break
+              } else {
+                push_utf8(out, u1)
+              }
+            }
+          }
+        } else {
+          err = .Some("invalid string escape at byte ${i - 1}")
+          break
+        }
+      } else if c < 32 {
+        err = .Some("unescaped control byte ${c} in string at byte ${i}")
+        break
+      } else {
+        out.push_byte(c)
+        i = i + 1
+      }
+    }
+  }
+  match err {
+    .Some(msg) => .Err(msg),
+    .None => {
+      if i == start + 1 || raw[i - 1] != 34 {
+        return .Err("unterminated string starting at byte ${start}")
+      }
+      match buf.to_string() {
+        .Ok(s) => .Ok((s, i)),
+        .Err(e) => .Err("invalid UTF-8 in JSON string: ${e}")
+      }
+    }
+  }
+}
+
+fn parse_number(raw: Bytes, start: Int) -> Result[(Json, Int), String] / {} {
+  let mut i = start
+  let mut neg = false
+  if i < raw.len && raw[i] == 45 {
+    neg = true
+    i = i + 1
+  }
+  let digit_start = i
+  while i < raw.len && raw[i] >= 48 && raw[i] <= 57 {
+    i = i + 1
+  }
+  if i == digit_start {
+    return .Err("expected digit at byte ${start}")
+  }
+  let mut is_float = false
+  if i < raw.len && raw[i] == 46 {
+    is_float = true
+    i = i + 1
+    let frac_start = i
+    while i < raw.len && raw[i] >= 48 && raw[i] <= 57 {
+      i = i + 1
+    }
+    if i == frac_start {
+      return .Err("expected fractional digit at byte ${i}")
+    }
+  }
+  if i < raw.len && (raw[i] == 101 || raw[i] == 69) {
+    is_float = true
+    i = i + 1
+    if i < raw.len && (raw[i] == 43 || raw[i] == 45) {
+      i = i + 1
+    }
+    let exp_start = i
+    while i < raw.len && raw[i] >= 48 && raw[i] <= 57 {
+      i = i + 1
+    }
+    if i == exp_start {
+      return .Err("expected exponent digit at byte ${i}")
+    }
+  }
+  if is_float {
+    return .Ok((Json.Float(0.0), i))
+  }
+  // Parse signed 64-bit integer without overflow on Int64.min_int
+  let mut acc = 0
+  let mut k = digit_start
+  while k < i {
+    let d = raw[k] - 48
+    if neg {
+      acc = acc.wrapping_mul(10).wrapping_sub(d)
+    } else {
+      acc = acc.wrapping_mul(10).wrapping_add(d)
+    }
+    k = k + 1
+  }
+  .Ok((Json.Int(acc), i))
+}
+
+fn match_lit(raw: Bytes, pos: Int, lit: Bytes) -> Bool / {} {
+  if pos + lit.len > raw.len { return false }
+  raw[pos..<(pos + lit.len)] == lit
+}
+
+fn parse_value(raw: Bytes, start: Int, depth: Int) -> Result[(Json, Int), String] / {} {
+  if depth > MAX_DEPTH {
+    return .Err("JSON nesting exceeds max depth ${MAX_DEPTH}")
+  }
+  let i = skip_ws(raw, start)
+  if i >= raw.len {
+    return .Err("unexpected EOF at byte ${i}")
+  }
+  let c = raw[i]
+  if c == 34 {
+    let (s, next) = parse_string(raw, i)?
+    .Ok((Json.Str(s), next))
+  } else if c == 91 {
+    let mut pos = skip_ws(raw, i + 1)
+    if pos < raw.len && raw[pos] == 93 {
+      return .Ok((Json.Arr([]), pos + 1))
+    }
+    let mut err: Option[String] = .None
+    let items = List[Json].build { out =>
+      loop {
+        match parse_value(raw, pos, depth + 1) {
+          .Err(e) => { err = .Some(e); break },
+          .Ok((v, next)) => {
+            out.push(v)
+            pos = skip_ws(raw, next)
+            if pos >= raw.len {
+              err = .Some("unterminated array at byte ${pos}")
+              break
+            }
+            if raw[pos] == 93 {
+              pos = pos + 1
+              break
+            } else if raw[pos] == 44 {
+              pos = pos + 1
+            } else {
+              err = .Some("expected ',' or ']' at byte ${pos}")
+              break
+            }
+          }
+        }
+      }
+    }
+    match err {
+      .Some(e) => .Err(e),
+      .None => .Ok((Json.Arr(items), pos))
+    }
+  } else if c == 123 {
+    let mut pos = skip_ws(raw, i + 1)
+    if pos < raw.len && raw[pos] == 125 {
+      return .Ok((Json.Obj(Map[String, Json].build { _ => unit }), pos + 1))
+    }
+    let mut err: Option[String] = .None
+    let fields = Map[String, Json].build { out =>
+      loop {
+        pos = skip_ws(raw, pos)
+        match parse_string(raw, pos) {
+          .Err(e) => { err = .Some(e); break },
+          .Ok((k, after_key)) => {
+            pos = skip_ws(raw, after_key)
+            if pos >= raw.len || raw[pos] != 58 {
+              err = .Some("expected ':' after key '${k}' at byte ${pos}")
+              break
+            }
+            match parse_value(raw, pos + 1, depth + 1) {
+              .Err(e) => { err = .Some(e); break },
+              .Ok((v, after_val)) => {
+                ignore(out.insert(k, v))
+                pos = skip_ws(raw, after_val)
+                if pos >= raw.len {
+                  err = .Some("unterminated object at byte ${pos}")
+                  break
+                }
+                if raw[pos] == 125 {
+                  pos = pos + 1
+                  break
+                } else if raw[pos] == 44 {
+                  pos = pos + 1
+                } else {
+                  err = .Some("expected ',' or '}' at byte ${pos}")
+                  break
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    match err {
+      .Some(e) => .Err(e),
+      .None => .Ok((Json.Obj(fields), pos))
+    }
+  } else if c == 116 && match_lit(raw, i, b"true") {
+    .Ok((Json.Bool(true), i + 4))
+  } else if c == 102 && match_lit(raw, i, b"false") {
+    .Ok((Json.Bool(false), i + 5))
+  } else if c == 110 && match_lit(raw, i, b"null") {
+    .Ok((Json.Null, i + 4))
+  } else if c == 45 || (c >= 48 && c <= 57) {
+    parse_number(raw, i)
+  } else {
+    .Err("unexpected byte ${c} at byte ${i}")
+  }
+}
+
+pub fn parse(text: String) -> Result[Json, String] / {} {
+  let raw = text.bytes()
+  let (val, next) = parse_value(raw, 0, 0)?
+  let end = skip_ws(raw, next)
+  if end != raw.len {
+    return .Err("trailing garbage at byte ${end}")
+  }
+  .Ok(val)
+}

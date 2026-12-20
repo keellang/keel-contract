@@ -1,0 +1,261 @@
+package keel_contract version "0.1.0"
+module dsl
+
+/* ============================================================================
+ * Structured Type Matchers (matched against keel.api.v1 type_ast / ret_ast)
+ * ============================================================================ */
+
+pub enum TypePat {
+  Any,
+  Prim(name: String),
+  Var(name: String),
+  Builtin(name: String, args: List[TypePat]),
+  Tuple(items: List[TypePat]),
+  Nominal(name: String, pkg: Option[String], mod_path: Option[String], args: List[TypePat]),
+  ScopedMut(inner: TypePat),
+  ScopedView(view: String),
+  FnPat(sendable: Option[Bool])
+}
+
+pub fn ty_any() -> TypePat / {} = .Any
+pub fn ty_unit() -> TypePat / {} = .Prim("Unit")
+pub fn ty_bool() -> TypePat / {} = .Prim("Bool")
+pub fn ty_int() -> TypePat / {} = .Prim("Int")
+pub fn ty_float() -> TypePat / {} = .Prim("Float")
+pub fn ty_rune() -> TypePat / {} = .Prim("Rune")
+pub fn ty_string() -> TypePat / {} = .Prim("String")
+pub fn ty_bytes() -> TypePat / {} = .Prim("Bytes")
+pub fn ty_var(name: String) -> TypePat / {} = .Var(name)
+pub fn ty_option(inner: TypePat) -> TypePat / {} = .Builtin("Option", [inner])
+pub fn ty_result(ok: TypePat, err: TypePat) -> TypePat / {} = .Builtin("Result", [ok, err])
+pub fn ty_list(inner: TypePat) -> TypePat / {} = .Builtin("List", [inner])
+pub fn ty_set(inner: TypePat) -> TypePat / {} = .Builtin("Set", [inner])
+pub fn ty_map(k: TypePat, v: TypePat) -> TypePat / {} = .Builtin("Map", [k, v])
+pub fn ty_nominal(name: String) -> TypePat / {} = .Nominal(name, .None, .None, [])
+pub fn ty_nominal_in(pkg: String, mod_path: String, name: String) -> TypePat / {} =
+  .Nominal(name, .Some(pkg), .Some(mod_path), [])
+pub fn ty_nominal_app(name: String, args: List[TypePat]) -> TypePat / {} =
+  .Nominal(name, .None, .None, args)
+pub fn ty_scoped_mut(inner: TypePat) -> TypePat / {} = .ScopedMut(inner)
+pub fn ty_scoped_view(view: String) -> TypePat / {} = .ScopedView(view)
+
+/* ============================================================================
+ * Pure / {} Legal-Representation Invariant AST (Layer 2 Z3 verification)
+ * ============================================================================ */
+
+pub enum InvExpr {
+  Field(name: String),
+  IntLit(v: Int),
+  BoolLit(v: Bool),
+  StrLen(inner: InvExpr),
+  BytesLen(inner: InvExpr),
+  Neg(inner: InvExpr),
+  Not(inner: InvExpr),
+  Add(l: InvExpr, r: InvExpr),
+  Sub(l: InvExpr, r: InvExpr),
+  Mul(l: InvExpr, r: InvExpr),
+  Eq(l: InvExpr, r: InvExpr),
+  Ne(l: InvExpr, r: InvExpr),
+  Lt(l: InvExpr, r: InvExpr),
+  Le(l: InvExpr, r: InvExpr),
+  Gt(l: InvExpr, r: InvExpr),
+  Ge(l: InvExpr, r: InvExpr),
+  And(l: InvExpr, r: InvExpr),
+  Or(l: InvExpr, r: InvExpr),
+  Implies(l: InvExpr, r: InvExpr),
+  Ite(cond: InvExpr, then_e: InvExpr, else_e: InvExpr)
+}
+
+pub fn field(name: String) -> InvExpr / {} = .Field(name)
+pub fn lit_int(v: Int) -> InvExpr / {} = .IntLit(v)
+pub fn lit_bool(v: Bool) -> InvExpr / {} = .BoolLit(v)
+pub fn str_len(e: InvExpr) -> InvExpr / {} = .StrLen(e)
+pub fn bytes_len(e: InvExpr) -> InvExpr / {} = .BytesLen(e)
+pub fn neg(e: InvExpr) -> InvExpr / {} = .Neg(e)
+pub fn bnot(e: InvExpr) -> InvExpr / {} = .Not(e)
+pub fn add(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Add(l, r)
+pub fn sub(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Sub(l, r)
+pub fn mul(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Mul(l, r)
+pub fn eq(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Eq(l, r)
+pub fn ne(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Ne(l, r)
+pub fn lt(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Lt(l, r)
+pub fn le(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Le(l, r)
+pub fn gt(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Gt(l, r)
+pub fn ge(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Ge(l, r)
+pub fn band(l: InvExpr, r: InvExpr) -> InvExpr / {} = .And(l, r)
+pub fn bor(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Or(l, r)
+pub fn implies(l: InvExpr, r: InvExpr) -> InvExpr / {} = .Implies(l, r)
+pub fn ite(c: InvExpr, t: InvExpr, e: InvExpr) -> InvExpr / {} = .Ite(c, t, e)
+
+pub record InvariantSpec(
+  inv_owner: String,
+  inv_name: String,
+  inv_predicate: InvExpr
+)
+
+/* ============================================================================
+ * Interface, Dirty-Boundary & Unsafe-Budget Contract Specs
+ * ============================================================================ */
+
+pub record NominalContract(
+  nc_name: String,
+  nc_kind: String,
+  nc_opaque: Bool,
+  nc_is_data: Option[Bool],
+  nc_is_sendable: Option[Bool],
+  nc_structural_eq: Option[Bool]
+)
+
+pub record FnContract(
+  fc_name: String,
+  fc_params: Option[List[TypePat]],
+  fc_ret: Option[TypePat],
+  fc_max_effects: List[String],
+  fc_allow_unsafe: Bool
+)
+
+pub record ConstContract(
+  cc_name: String,
+  cc_type: TypePat
+)
+
+pub record DirtyBoundaryPolicy(
+  db_dirty_prims: List[String],
+  db_allowed_ingress_fns: List[String],
+  db_allowed_bypass_fns: List[String],
+  db_require_opaque_return: Bool
+)
+
+pub record UnsafeBudget(
+  ub_max_sites: Int,
+  ub_allowed_fns: List[String],
+  ub_forbid_unknown_reachability: Bool
+)
+
+pub record ModuleContract(
+  mc_module: String,
+  mc_nominals: List[NominalContract],
+  mc_fns: List[FnContract],
+  mc_consts: List[ConstContract],
+  mc_forbid_extra_exports: Bool,
+  mc_dirty_policy: Option[DirtyBoundaryPolicy],
+  mc_unsafe_budget: Option[UnsafeBudget],
+  mc_invariants: List[InvariantSpec]
+)
+
+pub record ContractSpec(
+  cs_package: String,
+  cs_modules: List[ModuleContract]
+)
+
+/* ============================================================================
+ * Ergonomic Pure-Keel Builder DSL (trailing blocks, zero Core extensions)
+ * ============================================================================ */
+
+pub class ModuleBuilder(
+  mut mb_module: String,
+  mut mb_nominals: List[NominalContract],
+  mut mb_fns: List[FnContract],
+  mut mb_consts: List[ConstContract],
+  mut mb_forbid_extra_exports: Bool,
+  mut mb_dirty_policy: Option[DirtyBoundaryPolicy],
+  mut mb_unsafe_budget: Option[UnsafeBudget],
+  mut mb_invariants: List[InvariantSpec]
+) {
+  pub fn opaque_record(self, name: String, is_data: Bool, is_sendable: Bool, structural_eq: Bool) -> Unit / Mut {
+    self.mb_nominals = List[NominalContract].build { out =>
+      self.mb_nominals.for_each(x => out.push(x))
+      out.push(NominalContract(name, "record", true, .Some(is_data), .Some(is_sendable), .Some(structural_eq)))
+    }
+  }
+
+  pub fn opaque_enum(self, name: String, is_data: Bool, is_sendable: Bool, structural_eq: Bool) -> Unit / Mut {
+    self.mb_nominals = List[NominalContract].build { out =>
+      self.mb_nominals.for_each(x => out.push(x))
+      out.push(NominalContract(name, "enum", true, .Some(is_data), .Some(is_sendable), .Some(structural_eq)))
+    }
+  }
+
+  pub fn opaque_class(self, name: String) -> Unit / Mut {
+    self.mb_nominals = List[NominalContract].build { out =>
+      self.mb_nominals.for_each(x => out.push(x))
+      out.push(NominalContract(name, "class", true, .Some(false), .Some(false), .Some(false)))
+    }
+  }
+
+  pub fn nominal(self, nc: NominalContract) -> Unit / Mut {
+    self.mb_nominals = List[NominalContract].build { out =>
+      self.mb_nominals.for_each(x => out.push(x))
+      out.push(nc)
+    }
+  }
+
+  pub fn func(self, name: String, params: List[TypePat], ret: TypePat, max_effects: List[String]) -> Unit / Mut {
+    self.mb_fns = List[FnContract].build { out =>
+      self.mb_fns.for_each(x => out.push(x))
+      out.push(FnContract(name, .Some(params), .Some(ret), max_effects, false))
+    }
+  }
+
+  pub fn fn_contract(self, fc: FnContract) -> Unit / Mut {
+    self.mb_fns = List[FnContract].build { out =>
+      self.mb_fns.for_each(x => out.push(x))
+      out.push(fc)
+    }
+  }
+
+  pub fn const_export(self, name: String, ty: TypePat) -> Unit / Mut {
+    self.mb_consts = List[ConstContract].build { out =>
+      self.mb_consts.for_each(x => out.push(x))
+      out.push(ConstContract(name, ty))
+    }
+  }
+
+  pub fn closed_surface(self) -> Unit / Mut {
+    self.mb_forbid_extra_exports = true
+  }
+
+  pub fn dirty_boundary(self, allowed_ingress: List[String], allowed_bypass: List[String]) -> Unit / Mut {
+    self.mb_dirty_policy = .Some(DirtyBoundaryPolicy(["String", "Bytes"], allowed_ingress, allowed_bypass, true))
+  }
+
+  pub fn dirty_policy(self, p: DirtyBoundaryPolicy) -> Unit / Mut {
+    self.mb_dirty_policy = .Some(p)
+  }
+
+  pub fn unsafe_budget(self, max_sites: Int, allowed_fns: List[String], forbid_unknown: Bool) -> Unit / Mut {
+    self.mb_unsafe_budget = .Some(UnsafeBudget(max_sites, allowed_fns, forbid_unknown))
+  }
+
+  pub fn invariant(self, owner: String, name: String, pred: InvExpr) -> Unit / Mut {
+    self.mb_invariants = List[InvariantSpec].build { out =>
+      self.mb_invariants.for_each(x => out.push(x))
+      out.push(InvariantSpec(owner, name, pred))
+    }
+  }
+
+  pub fn finish(self) -> ModuleContract / {} =
+    ModuleContract(self.mb_module, self.mb_nominals, self.mb_fns, self.mb_consts,
+      self.mb_forbid_extra_exports, self.mb_dirty_policy, self.mb_unsafe_budget, self.mb_invariants)
+}
+
+pub class ContractBuilder(mut cb_package: String, mut cb_modules: List[ModuleContract]) {
+  pub fn module_contract(self, mod_name: String, build_fn: scoped fn(ModuleBuilder) -> Unit / Mut) -> Unit / Mut {
+    let mb = ModuleBuilder(mod_name, [], [], [], false, .None, .None, [])
+    build_fn(mb)
+    let mc = mb.finish()
+    self.cb_modules = List[ModuleContract].build { out =>
+      self.cb_modules.for_each(x => out.push(x))
+      out.push(mc)
+    }
+  }
+
+  pub fn finish(self) -> ContractSpec / {} =
+    ContractSpec(self.cb_package, self.cb_modules)
+}
+
+pub fn contract(pkg_name: String, build_fn: scoped fn(ContractBuilder) -> Unit / Mut) -> ContractSpec / Mut {
+  let cb = ContractBuilder(pkg_name, [])
+  build_fn(cb)
+  cb.finish()
+}

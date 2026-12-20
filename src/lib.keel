@@ -1,0 +1,50 @@
+package keel_contract version "0.1.0"
+module lib
+
+import package std
+pub import module json
+pub import module dsl
+pub import module api_check
+pub import module ir_verify
+
+pub record FullReport(
+  ok: Bool,
+  api_report: api_check.ApiCheckReport,
+  inv_report: Option[ir_verify.InvariantReport]
+)
+
+pub fn verify_api_json(spec: dsl.ContractSpec,
+    api_json_text: String) -> Result[api_check.ApiCheckReport, String] / Mut =
+  api_check.verify_api(spec, api_json_text)
+
+pub fn verify_invariants_json(spec: dsl.ContractSpec, api_json_text: String,
+    ir_json_text: String) -> Result[ir_verify.InvariantReport, String] / {IO, Mut} =
+  ir_verify.verify_invariants(spec, api_json_text, ir_json_text)
+
+pub fn verify_project(keel_bin: String, project_dir: String,
+    spec: dsl.ContractSpec, verify_invs: Bool) -> Result[FullReport, String] / {IO, Mut} {
+  let api_out = std.process.run(keel_bin, ["--dump-api-json", "--no-opt", "--project", project_dir])?
+  if !std.process.success(api_out) {
+    let err_s = match api_out.stderr.to_string() { .Ok(s) => s, .Err(_) => "keel --dump-api-json failed" }
+    return .Err("keel --dump-api-json failed (exit ${api_out.code}): ${err_s}")
+  }
+  let api_text = match api_out.stdout.to_string() {
+    .Ok(s) => s,
+    .Err(e) => return .Err("invalid UTF-8 from --dump-api-json: ${e}")
+  }
+  let api_rep = api_check.verify_api(spec, api_text)?
+  if !verify_invs {
+    return .Ok(FullReport(api_rep.ok, api_rep, .None))
+  }
+  let ir_out = std.process.run(keel_bin, ["--dump-ir-json", "--no-opt", "--project", project_dir])?
+  if !std.process.success(ir_out) {
+    let err_s = match ir_out.stderr.to_string() { .Ok(s) => s, .Err(_) => "keel --dump-ir-json failed" }
+    return .Err("keel --dump-ir-json failed (exit ${ir_out.code}): ${err_s}")
+  }
+  let ir_text = match ir_out.stdout.to_string() {
+    .Ok(s) => s,
+    .Err(e) => return .Err("invalid UTF-8 from --dump-ir-json: ${e}")
+  }
+  let inv_rep = ir_verify.verify_invariants(spec, api_text, ir_text)?
+  .Ok(FullReport(api_rep.ok && inv_rep.ok, api_rep, .Some(inv_rep)))
+}

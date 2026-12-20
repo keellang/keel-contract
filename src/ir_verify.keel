@@ -1,0 +1,1179 @@
+package keel_contract version "0.1.0"
+module ir_verify
+
+import package std
+import module json as j
+import module dsl
+
+pub enum SiteStatus {
+  Proved,
+  Violated(model: String),
+  Unknown(reason: String)
+}
+
+pub record SiteResult(
+  sr_owner: String,
+  sr_invariant: String,
+  sr_op: String,
+  sr_func: String,
+  sr_block: Int,
+  sr_dst: Int,
+  sr_status: SiteStatus
+)
+
+pub record InvariantReport(
+  ok: Bool,
+  sites: List[SiteResult],
+  proved_count: Int,
+  violated_count: Int,
+  unknown_count: Int
+)
+
+/* ============================================================================
+ * Z3 Discovery & SMT-LIB2 Execution (matches compiler/build/opt_verify.keel)
+ * ============================================================================ */
+
+fn is_ws(b: Int) -> Bool / {} = b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+
+fn trim(s: String) -> String / {} {
+  let raw = s.bytes()
+  let mut lo = 0
+  let mut hi = raw.len
+  while lo < hi && is_ws(raw[lo]) { lo = lo + 1 }
+  while hi > lo && is_ws(raw[hi - 1]) { hi = hi - 1 }
+  match raw[lo..<hi].to_string() { .Ok(v) => v, .Err(_) => "" }
+}
+
+fn split_byte(s: String, sep: Int) -> List[String] / {} {
+  let raw = s.bytes()
+  List[String].build { out =>
+    let mut start = 0
+    let mut i = 0
+    while i < raw.len {
+      if raw[i] == sep {
+        match raw[start..<i].to_string() { .Ok(seg) => out.push(seg), .Err(_) => unit }
+        start = i + 1
+      }
+      i = i + 1
+    }
+    match raw[start..<raw.len].to_string() { .Ok(seg) => out.push(seg), .Err(_) => unit }
+  }
+}
+
+fn get_env_trim(key: String) -> String / IO = match std.env.get(key) {
+  .Ok(.Some(v)) => trim(v),
+  _ => ""
+}
+
+fn is_exec_file(path: String, win: Bool) -> Bool / IO {
+  let p = match io.realpath(path) { .Ok(f) => f, .Err(_) => return false }
+  match io.metadata(p) { .Ok(("file", _)) => unit, _ => return false }
+  if win { return true }
+  let probe = match io.metadata("/bin/test") { .Ok(_) => "/bin/test", _ => "/usr/bin/test" }
+  match std.process.run_with(probe, ["-x", p], b"", [], .None, 0) {
+    .Ok(out) => out.code == 0,
+    .Err(_) => false
+  }
+}
+
+pub fn find_z3() -> Result[String, String] / IO {
+  let win = io.platform().0 == "windows"
+  let primary = get_env_trim("KEEL_Z3")
+  let cfg = if primary != "" { primary } else { get_env_trim("KEEL_Z3_BIN") }
+  if cfg != "" {
+    if is_exec_file(cfg, win) { return .Ok(cfg) }
+    return .Err("configured Z3 binary not found: ${cfg}")
+  }
+  let dirs = split_byte(get_env_trim("PATH"), if win { 59 } else { 58 })
+  let exts = if win { ["", ".exe", ".cmd", ".bat"] } else { [""] }
+  let mut i = 0
+  while i < dirs.len {
+    let d = trim(dirs[i])
+    if d != "" {
+      let mut k = 0
+      while k < exts.len {
+        let cand = "${d}/z3${exts[k]}"
+        if is_exec_file(cand, win) { return .Ok(cand) }
+        k = k + 1
+      }
+    }
+    i = i + 1
+  }
+  .Err("z3 not found on PATH (set KEEL_Z3 to override)")
+}
+
+fn first_line(s: String) -> String / {} {
+  let lines = split_byte(s, 10)
+  let mut i = 0
+  while i < lines.len {
+    let t = trim(lines[i])
+    if t != "" { return t }
+    i = i + 1
+  }
+  ""
+}
+
+fn run_z3(z3_bin: String, script: String) -> SiteStatus / IO {
+  match std.process.run_with(z3_bin, ["-smt2", "-in"], script.bytes(), [], .None, 15000) {
+    .Err(e) => .Unknown("z3 execution failed: ${e}"),
+    .Ok(out) => {
+      let stdout = match out.stdout.to_string() { .Ok(s) => s, .Err(_) => "" }
+      let stderr = match out.stderr.to_string() { .Ok(s) => s, .Err(_) => "" }
+      let verdict = first_line(stdout)
+      if verdict == "unsat" {
+        .Proved
+      } else if verdict == "sat" {
+        .Violated(trim(stdout))
+      } else if verdict == "unknown" {
+        .Unknown("z3 returned unknown")
+      } else {
+        .Unknown("unexpected z3 output (exit ${out.code}): ${trim(stdout)} ${trim(stderr)}")
+      }
+    }
+  }
+}
+
+/* ============================================================================
+ * Symbol & Schema Helpers
+ * ============================================================================ */
+
+fn local_symbol_name(key: String) -> String / {} {
+  let raw = key.bytes()
+  // #symbol:<len>:<pkg><len>:<ver>...<len>:<local>
+  if raw.len >= 8 && raw[0..<8] == b"#symbol:" {
+    let mut off = 8
+    let mut last = key
+    while off < raw.len {
+      if raw[off] == 46 {
+        match raw[(off + 1)..<raw.len].to_string() { .Ok(tail) => last = tail, .Err(_) => unit }
+        break
+      }
+      let mut colon = off
+      while colon < raw.len && raw[colon] != 58 { colon = colon + 1 }
+      if colon >= raw.len { break }
+      let mut n = 0
+      let mut k = off
+      while k < colon {
+        let d = raw[k] - 48
+        if d < 0 || d > 9 { return last }
+        n = n * 10 + d
+        k = k + 1
+      }
+      let start = colon + 1
+      let stop = start + n
+      if stop > raw.len { break }
+      match raw[start..<stop].to_string() { .Ok(seg) => last = seg, .Err(_) => break }
+      off = stop
+    }
+    return last
+  }
+  key
+}
+
+fn owner_matches(site_owner: String, target_owner: String) -> Bool / {} =
+  site_owner == target_owner || local_symbol_name(site_owner) == target_owner
+
+fn parse_schema_fields(schema_node: j.Json) -> List[(String, String)] / {} {
+  match (j.obj_str(schema_node, "tag"), j.obj_arr(schema_node, "fields")) {
+    (.Some("Poly"), .Some(fs)) => if fs.len >= 2 { parse_schema_fields(fs[1]) } else { [] },
+    (.Some("Record"), .Some(fs)) => extract_field_specs(fs),
+    (.Some("Class"), .Some(fs)) => extract_field_specs(fs),
+    _ => []
+  }
+}
+
+fn extract_field_specs(outer: List[j.Json]) -> List[(String, String)] / {} {
+  if outer.len == 0 { return [] }
+  match j.as_arr(outer[0]) {
+    .None => [],
+    .Some(items) => List[(String, String)].build { out =>
+      let mut i = 0
+      while i < items.len {
+        match j.obj_str(items[i], "field") {
+          .Some(name) => {
+            let ty_tag = match j.obj_get(items[i], "field_ty") {
+              .Some(ft) => match j.obj_str(ft, "tag") { .Some(t) => t, .None => "TInt" },
+              .None => "TInt"
+            }
+            out.push((name, ty_tag))
+          },
+          .None => unit
+        }
+        i = i + 1
+      }
+    }
+  }
+}
+
+fn ty_nominal_name(ty_node: j.Json) -> Option[String] / {} {
+  match (j.obj_str(ty_node, "tag"), j.obj_arr(ty_node, "fields")) {
+    (.Some("TNominal"), .Some(fs)) => if fs.len >= 1 { j.as_str(fs[0]) } else { .None },
+    (.Some("TScopedMut"), .Some(fs)) => if fs.len >= 1 { ty_nominal_name(fs[0]) } else { .None },
+    _ => .None
+  }
+}
+
+/* ============================================================================
+ * SMT-LIB2 BitVector Helpers (64-bit signed two's complement)
+ * ============================================================================ */
+
+fn bv64_lit(n: Int) -> String / {} {
+  if n >= 0 {
+    "(_ bv${n} 64)"
+  } else {
+    // Handle Int64.min_int safely: -9223372036854775808 == #x8000000000000000
+    let min_i64 = (-9223372036854775807) - 1
+    if n == min_i64 {
+      "#x8000000000000000"
+    } else {
+      "(bvneg (_ bv${0 - n} 64))"
+    }
+  }
+}
+
+fn parse_dec_int(s: String) -> Option[Int] / {} {
+  let raw = s.bytes()
+  if raw.len == 0 { return .None }
+  let mut i = 0
+  let mut neg = false
+  if raw[0] == 45 { neg = true; i = 1 }
+  if i >= raw.len { return .None }
+  let mut acc = 0
+  while i < raw.len {
+    let d = raw[i] - 48
+    if d < 0 || d > 9 { return .None }
+    if neg { acc = acc.wrapping_mul(10).wrapping_sub(d) }
+    else { acc = acc.wrapping_mul(10).wrapping_add(d) }
+    i = i + 1
+  }
+  .Some(acc)
+}
+
+fn no_sadd_overflow(a: String, b: String) -> String / {} {
+  let zero = "(_ bv0 64)"
+  let sa = "(bvslt ${a} ${zero})"
+  let sb = "(bvslt ${b} ${zero})"
+  let sr = "(bvslt (bvadd ${a} ${b}) ${zero})"
+  "(not (and (= ${sa} ${sb}) (not (= ${sr} ${sa}))))"
+}
+
+fn no_ssub_overflow(a: String, b: String) -> String / {} {
+  let zero = "(_ bv0 64)"
+  let sa = "(bvslt ${a} ${zero})"
+  let sb = "(bvslt ${b} ${zero})"
+  let sr = "(bvslt (bvsub ${a} ${b}) ${zero})"
+  "(not (and (not (= ${sa} ${sb})) (not (= ${sr} ${sa}))))"
+}
+
+fn no_sneg_overflow(a: String) -> String / {} = "(not (= ${a} #x8000000000000000))"
+
+/* ============================================================================
+ * Symbolic Execution Environment & Invariant Compiler
+ * ============================================================================ */
+
+enum SymVal {
+  SBv(expr: String),
+  SBool(expr: String),
+  SLen(len_bv: String),
+  SObj(owner: String, fields: Map[String, SymVal]),
+  SUnknown(reason: String)
+}
+
+fn sym_as_bv(v: SymVal) -> Result[String, String] / {} = match v {
+  .SBv(e) => .Ok(e),
+  .SLen(e) => .Ok(e),
+  .SBool(_) => .Err("expected Int bitvector, got Bool"),
+  .SObj(o, _) => .Err("expected Int bitvector, got nominal '${o}'"),
+  .SUnknown(r) => .Err("unknown symbolic value: ${r}")
+}
+
+fn sym_as_bool(v: SymVal) -> Result[String, String] / {} = match v {
+  .SBool(e) => .Ok(e),
+  .SBv(_) => .Err("expected Bool, got Int bitvector"),
+  .SLen(_) => .Err("expected Bool, got length value"),
+  .SObj(o, _) => .Err("expected Bool, got nominal '${o}'"),
+  .SUnknown(r) => .Err("unknown symbolic value: ${r}")
+}
+
+fn compile_inv_expr(expr: dsl.InvExpr, fields: Map[String, SymVal]) -> Result[SymVal, String] / {} {
+  match expr {
+    .Field(name) => match fields.get(name) {
+      .Some(v) => .Ok(v),
+      .None => .Err("invariant references unknown field '${name}'")
+    },
+    .IntLit(n) => .Ok(.SBv(bv64_lit(n))),
+    .BoolLit(b) => .Ok(.SBool(if b { "true" } else { "false" })),
+    .StrLen(inner) => {
+      let v = compile_inv_expr(inner, fields)?
+      match v {
+        .SLen(e) => .Ok(.SBv(e)),
+        .SBv(e) => .Ok(.SBv(e)),
+        _ => .Err("str_len requires String/length symbolic field")
+      }
+    },
+    .BytesLen(inner) => {
+      let v = compile_inv_expr(inner, fields)?
+      match v {
+        .SLen(e) => .Ok(.SBv(e)),
+        .SBv(e) => .Ok(.SBv(e)),
+        _ => .Err("bytes_len requires Bytes/length symbolic field")
+      }
+    },
+    .Neg(inner) => {
+      let v = compile_inv_expr(inner, fields)?
+      let b = sym_as_bv(v)?
+      .Ok(.SBv("(bvneg ${b})"))
+    },
+    .Not(inner) => {
+      let v = compile_inv_expr(inner, fields)?
+      let b = sym_as_bool(v)?
+      .Ok(.SBool("(not ${b})"))
+    },
+    .Add(l, r) => {
+      let lb = sym_as_bv(compile_inv_expr(l, fields)?)?
+      let rb = sym_as_bv(compile_inv_expr(r, fields)?)?
+      .Ok(.SBv("(bvadd ${lb} ${rb})"))
+    },
+    .Sub(l, r) => {
+      let lb = sym_as_bv(compile_inv_expr(l, fields)?)?
+      let rb = sym_as_bv(compile_inv_expr(r, fields)?)?
+      .Ok(.SBv("(bvsub ${lb} ${rb})"))
+    },
+    .Mul(l, r) => {
+      let lb = sym_as_bv(compile_inv_expr(l, fields)?)?
+      let rb = sym_as_bv(compile_inv_expr(r, fields)?)?
+      .Ok(.SBv("(bvmul ${lb} ${rb})"))
+    },
+    .Eq(l, r) => {
+      let lv = compile_inv_expr(l, fields)?
+      let rv = compile_inv_expr(r, fields)?
+      match (lv, rv) {
+        (.SBool(a), .SBool(b)) => .Ok(.SBool("(= ${a} ${b})")),
+        _ => {
+          let a = sym_as_bv(lv)?
+          let b = sym_as_bv(rv)?
+          .Ok(.SBool("(= ${a} ${b})"))
+        }
+      }
+    },
+    .Ne(l, r) => {
+      let lv = compile_inv_expr(l, fields)?
+      let rv = compile_inv_expr(r, fields)?
+      match (lv, rv) {
+        (.SBool(a), .SBool(b)) => .Ok(.SBool("(not (= ${a} ${b}))")),
+        _ => {
+          let a = sym_as_bv(lv)?
+          let b = sym_as_bv(rv)?
+          .Ok(.SBool("(not (= ${a} ${b}))"))
+        }
+      }
+    },
+    .Lt(l, r) => {
+      let a = sym_as_bv(compile_inv_expr(l, fields)?)?
+      let b = sym_as_bv(compile_inv_expr(r, fields)?)?
+      .Ok(.SBool("(bvslt ${a} ${b})"))
+    },
+    .Le(l, r) => {
+      let a = sym_as_bv(compile_inv_expr(l, fields)?)?
+      let b = sym_as_bv(compile_inv_expr(r, fields)?)?
+      .Ok(.SBool("(bvsle ${a} ${b})"))
+    },
+    .Gt(l, r) => {
+      let a = sym_as_bv(compile_inv_expr(l, fields)?)?
+      let b = sym_as_bv(compile_inv_expr(r, fields)?)?
+      .Ok(.SBool("(bvsgt ${a} ${b})"))
+    },
+    .Ge(l, r) => {
+      let a = sym_as_bv(compile_inv_expr(l, fields)?)?
+      let b = sym_as_bv(compile_inv_expr(r, fields)?)?
+      .Ok(.SBool("(bvsge ${a} ${b})"))
+    },
+    .And(l, r) => {
+      let a = sym_as_bool(compile_inv_expr(l, fields)?)?
+      let b = sym_as_bool(compile_inv_expr(r, fields)?)?
+      .Ok(.SBool("(and ${a} ${b})"))
+    },
+    .Or(l, r) => {
+      let a = sym_as_bool(compile_inv_expr(l, fields)?)?
+      let b = sym_as_bool(compile_inv_expr(r, fields)?)?
+      .Ok(.SBool("(or ${a} ${b})"))
+    },
+    .Implies(l, r) => {
+      let a = sym_as_bool(compile_inv_expr(l, fields)?)?
+      let b = sym_as_bool(compile_inv_expr(r, fields)?)?
+      .Ok(.SBool("(=> ${a} ${b})"))
+    },
+    .Ite(c, th, el) => {
+      let cb = sym_as_bool(compile_inv_expr(c, fields)?)?
+      let tv = compile_inv_expr(th, fields)?
+      let ev = compile_inv_expr(el, fields)?
+      match (tv, ev) {
+        (.SBool(a), .SBool(b)) => .Ok(.SBool("(ite ${cb} ${a} ${b})")),
+        _ => {
+          let a = sym_as_bv(tv)?
+          let b = sym_as_bv(ev)?
+          .Ok(.SBv("(ite ${cb} ${a} ${b})"))
+        }
+      }
+    }
+  }
+}
+
+class SymCounter(mut next_id: Int) {
+  pub fn fresh(self, prefix: String) -> String / Mut {
+    let id = self.next_id
+    self.next_id = id + 1
+    "${prefix}_${id}"
+  }
+}
+
+record PathState(
+  env: Map[Int, SymVal],
+  decls: List[String],
+  asserts: List[String]
+)
+
+fn append_str(xs: List[String], v: String) -> List[String] / {} = List[String].build { b =>
+  xs.for_each(x => b.push(x))
+  b.push(v)
+}
+
+fn map_put[V](m: Map[Int, V], k: Int, v: V) -> Map[Int, V] / {} = Map[Int, V].build { b =>
+  m.entries().for_each(p => ignore(b.insert(p.0, p.1)))
+  ignore(b.insert(k, v))
+}
+
+fn smap_put[V](m: Map[String, V], k: String, v: V) -> Map[String, V] / {} = Map[String, V].build { b =>
+  m.entries().for_each(p => ignore(b.insert(p.0, p.1)))
+  ignore(b.insert(k, v))
+}
+
+fn fresh_for_ty(ctr: SymCounter, ty_node: j.Json, owner_key: String, owner_fields: List[(String, String)],
+    inv: dsl.InvariantSpec, decls: List[String], asserts: List[String]) -> (SymVal, List[String], List[String]) / Mut {
+  match j.obj_str(ty_node, "tag") {
+    .Some("TInt") => {
+      let name = ctr.fresh("i")
+      (.SBv(name), append_str(decls, "(declare-const ${name} (_ BitVec 64))"), asserts)
+    },
+    .Some("TBool") => {
+      let name = ctr.fresh("b")
+      (.SBool(name), append_str(decls, "(declare-const ${name} Bool)"), asserts)
+    },
+    .Some("TString") => {
+      let name = ctr.fresh("slen")
+      let d2 = append_str(decls, "(declare-const ${name} (_ BitVec 64))")
+      let a2 = append_str(asserts, "(bvsge ${name} (_ bv0 64))")
+      (.SLen(name), d2, a2)
+    },
+    .Some("TBytes") => {
+      let name = ctr.fresh("blen")
+      let d2 = append_str(decls, "(declare-const ${name} (_ BitVec 64))")
+      let a2 = append_str(asserts, "(bvsge ${name} (_ bv0 64))")
+      (.SLen(name), d2, a2)
+    },
+    .Some(tag) if tag == "TNominal" || tag == "TScopedMut" => match ty_nominal_name(ty_node) {
+      .Some(n) => if owner_matches(n, inv.inv_owner) && owner_fields.len > 0 {
+        // Inductive assumption: any existing value of the opaque nominal satisfies its invariant
+        let mut d = decls
+        let mut a = asserts
+        let f_map = MutMap[String, SymVal].new()
+        let mut i = 0
+        while i < owner_fields.len {
+          let (fname, fty) = owner_fields[i]
+          if fty == "TBool" {
+            let vname = ctr.fresh("f_${fname}")
+            d = append_str(d, "(declare-const ${vname} Bool)")
+            ignore(f_map.insert(fname, .SBool(vname)))
+          } else if fty == "TString" || fty == "TBytes" {
+            let vname = ctr.fresh("flen_${fname}")
+            d = append_str(d, "(declare-const ${vname} (_ BitVec 64))")
+            a = append_str(a, "(bvsge ${vname} (_ bv0 64))")
+            ignore(f_map.insert(fname, .SLen(vname)))
+          } else {
+            let vname = ctr.fresh("f_${fname}")
+            d = append_str(d, "(declare-const ${vname} (_ BitVec 64))")
+            ignore(f_map.insert(fname, .SBv(vname)))
+          }
+          i = i + 1
+        }
+        let fm = f_map.snapshot()
+        match compile_inv_expr(inv.inv_predicate, fm) {
+          .Ok(.SBool(pred_smt)) => a = append_str(a, pred_smt),
+          _ => unit
+        }
+        (.SObj(owner_key, fm), d, a)
+      } else {
+        (.SUnknown("nominal ${n}"), decls, asserts)
+      },
+      .None => (.SUnknown("nominal"), decls, asserts)
+    },
+    .Some(other) => (.SUnknown("type ${other}"), decls, asserts),
+    .None => (.SUnknown("missing type"), decls, asserts)
+  }
+}
+
+fn eval_instr(ctr: SymCounter, ins: j.Json, st: PathState,
+    owner_key: String, owner_fields: List[(String, String)], inv: dsl.InvariantSpec) -> PathState / Mut {
+  let dst = match j.obj_int(ins, "dst") { .Some(d) => d, .None => return st }
+  let ty_node = match j.obj_get(ins, "ty") { .Some(t) => t, .None => j.Json.Null }
+  let op_node = match j.obj_get(ins, "op") { .Some(o) => o, .None => j.Json.Null }
+  let op_tag = match j.obj_str(op_node, "tag") { .Some(t) => t, .None => "" }
+  let op_fields: List[j.Json] = match j.obj_arr(op_node, "fields") { .Some(fs) => fs, .None => [] }
+  let args: List[Int] = match j.obj_arr(ins, "args") {
+    .Some(xs) => List[Int].build { b =>
+      let mut i = 0
+      while i < xs.len {
+        match j.as_int(xs[i]) { .Some(id) => b.push(id), .None => unit }
+        i = i + 1
+      }
+    },
+    .None => []
+  }
+
+  fn get_arg(idx: Int) -> SymVal / {} = if idx < args.len {
+    match st.env.get(args[idx]) { .Some(v) => v, .None => SymVal.SUnknown("unbound r${args[idx]}") }
+  } else {
+    SymVal.SUnknown("missing arg #${idx}")
+  }
+
+  if op_tag == "Lit" && op_fields.len >= 1 {
+    let lit = op_fields[0]
+    let ltag = match j.obj_str(lit, "tag") { .Some(t) => t, .None => "" }
+    let lfs: List[j.Json] = match j.obj_arr(lit, "fields") { .Some(fs) => fs, .None => [] }
+    if ltag == "LInt" && lfs.len >= 1 {
+      match j.as_str(lfs[0]) {
+        .Some(s) => match parse_dec_int(s) {
+          .Some(n) => return PathState(map_put(st.env, dst, .SBv(bv64_lit(n))), st.decls, st.asserts),
+          .None => unit
+        },
+        .None => unit
+      }
+    } else if ltag == "LBool" && lfs.len >= 1 {
+      match j.as_bool(lfs[0]) {
+        .Some(b) => return PathState(map_put(st.env, dst, .SBool(if b { "true" } else { "false" })), st.decls, st.asserts),
+        .None => unit
+      }
+    } else if ltag == "LString" && lfs.len >= 1 {
+      match j.as_str(lfs[0]) {
+        .Some(s) => return PathState(map_put(st.env, dst, .SLen(bv64_lit(s.byte_len()))), st.decls, st.asserts),
+        .None => unit
+      }
+    } else if ltag == "LBytes" && lfs.len >= 1 {
+      match j.as_str(lfs[0]) {
+        .Some(hex_s) => return PathState(map_put(st.env, dst, .SLen(bv64_lit(hex_s.byte_len() / 2))), st.decls, st.asserts),
+        .None => unit
+      }
+    }
+  } else if op_tag == "Unary" && op_fields.len >= 1 {
+    match j.as_str(op_fields[0]) {
+      .Some("-") => match sym_as_bv(get_arg(0)) {
+        .Ok(a) => return PathState(map_put(st.env, dst, .SBv("(bvneg ${a})")), st.decls,
+          append_str(st.asserts, no_sneg_overflow(a))),
+        .Err(_) => unit
+      },
+      .Some("!") => match sym_as_bool(get_arg(0)) {
+        .Ok(a) => return PathState(map_put(st.env, dst, .SBool("(not ${a})")), st.decls, st.asserts),
+        .Err(_) => unit
+      },
+      .Some("~") => match sym_as_bv(get_arg(0)) {
+        .Ok(a) => return PathState(map_put(st.env, dst, .SBv("(bvnot ${a})")), st.decls, st.asserts),
+        .Err(_) => unit
+      },
+      _ => unit
+    }
+  } else if op_tag == "Binary" && op_fields.len >= 1 {
+    let bop = match j.as_str(op_fields[0]) { .Some(s) => s, .None => "" }
+    let lv = get_arg(0)
+    let rv = get_arg(1)
+    if bop == "&&" {
+      match (sym_as_bool(lv), sym_as_bool(rv)) {
+        (.Ok(a), .Ok(b)) => return PathState(map_put(st.env, dst, .SBool("(and ${a} ${b})")), st.decls, st.asserts),
+        _ => unit
+      }
+    } else if bop == "||" {
+      match (sym_as_bool(lv), sym_as_bool(rv)) {
+        (.Ok(a), .Ok(b)) => return PathState(map_put(st.env, dst, .SBool("(or ${a} ${b})")), st.decls, st.asserts),
+        _ => unit
+      }
+    } else if bop == "==" || bop == "!=" {
+      match (lv, rv) {
+        (.SBool(a), .SBool(b)) => {
+          let e = if bop == "==" { "(= ${a} ${b})" } else { "(not (= ${a} ${b}))" }
+          return PathState(map_put(st.env, dst, .SBool(e)), st.decls, st.asserts)
+        },
+        _ => match (sym_as_bv(lv), sym_as_bv(rv)) {
+          (.Ok(a), .Ok(b)) => {
+            let e = if bop == "==" { "(= ${a} ${b})" } else { "(not (= ${a} ${b}))" }
+            return PathState(map_put(st.env, dst, .SBool(e)), st.decls, st.asserts)
+          },
+          _ => unit
+        }
+      }
+    } else {
+      match (sym_as_bv(lv), sym_as_bv(rv)) {
+        (.Ok(a), .Ok(b)) => {
+          if bop == "+" {
+            return PathState(map_put(st.env, dst, .SBv("(bvadd ${a} ${b})")), st.decls,
+              append_str(st.asserts, no_sadd_overflow(a, b)))
+          } else if bop == "-" {
+            return PathState(map_put(st.env, dst, .SBv("(bvsub ${a} ${b})")), st.decls,
+              append_str(st.asserts, no_ssub_overflow(a, b)))
+          } else if bop == "*" {
+            return PathState(map_put(st.env, dst, .SBv("(bvmul ${a} ${b})")), st.decls, st.asserts)
+          } else if bop == "&" {
+            return PathState(map_put(st.env, dst, .SBv("(bvand ${a} ${b})")), st.decls, st.asserts)
+          } else if bop == "|" {
+            return PathState(map_put(st.env, dst, .SBv("(bvor ${a} ${b})")), st.decls, st.asserts)
+          } else if bop == "^" {
+            return PathState(map_put(st.env, dst, .SBv("(bvxor ${a} ${b})")), st.decls, st.asserts)
+          } else if bop == "<" {
+            return PathState(map_put(st.env, dst, .SBool("(bvslt ${a} ${b})")), st.decls, st.asserts)
+          } else if bop == "<=" {
+            return PathState(map_put(st.env, dst, .SBool("(bvsle ${a} ${b})")), st.decls, st.asserts)
+          } else if bop == ">" {
+            return PathState(map_put(st.env, dst, .SBool("(bvsgt ${a} ${b})")), st.decls, st.asserts)
+          } else if bop == ">=" {
+            return PathState(map_put(st.env, dst, .SBool("(bvsge ${a} ${b})")), st.decls, st.asserts)
+          }
+        },
+        _ => unit
+      }
+    }
+  } else if op_tag == "IntOp" && op_fields.len >= 1 {
+    let iop = match j.as_str(op_fields[0]) { .Some(s) => s, .None => "" }
+    match (sym_as_bv(get_arg(0)), sym_as_bv(get_arg(1))) {
+      (.Ok(a), .Ok(b)) => {
+        if iop == "wrapping_add" { return PathState(map_put(st.env, dst, .SBv("(bvadd ${a} ${b})")), st.decls, st.asserts) }
+        if iop == "wrapping_sub" { return PathState(map_put(st.env, dst, .SBv("(bvsub ${a} ${b})")), st.decls, st.asserts) }
+        if iop == "wrapping_mul" { return PathState(map_put(st.env, dst, .SBv("(bvmul ${a} ${b})")), st.decls, st.asserts) }
+      },
+      _ => unit
+    }
+  } else if op_tag == "StringOp" && op_fields.len >= 1 {
+    let sop = match j.as_str(op_fields[0]) { .Some(s) => s, .None => "" }
+    if sop == "len" || sop == "byte_len" || sop == "bytes_len" {
+      match get_arg(0) {
+        .SLen(e) => return PathState(map_put(st.env, dst, .SBv(e)), st.decls, st.asserts),
+        _ => unit
+      }
+    } else if sop == "bytes" || sop == "from_string" {
+      match get_arg(0) {
+        .SLen(e) => return PathState(map_put(st.env, dst, .SLen(e)), st.decls, st.asserts),
+        _ => unit
+      }
+    }
+  } else if op_tag == "BuilderNew" {
+    if args.len >= 1 {
+      match get_arg(0) {
+        .SObj(own, flds) => return PathState(map_put(st.env, dst, .SObj(own, flds)), st.decls, st.asserts),
+        _ => unit
+      }
+    }
+  } else if op_tag == "BuilderFreeze" {
+    if args.len >= 1 {
+      match get_arg(0) {
+        .SObj(own, flds) => return PathState(map_put(st.env, dst, .SObj(own, flds)), st.decls, st.asserts),
+        _ => unit
+      }
+    }
+  } else if op_tag == "FieldGet" && op_fields.len >= 1 {
+    match (j.as_str(op_fields[0]), get_arg(0)) {
+      (.Some(fname), .SObj(_, flds)) => match flds.get(fname) {
+        .Some(v) => return PathState(map_put(st.env, dst, v), st.decls, st.asserts),
+        .None => unit
+      },
+      _ => unit
+    }
+  } else if op_tag == "Construct" && op_fields.len >= 1 {
+    match j.as_str(op_fields[0]) {
+      .Some(own) => if owner_matches(own, inv.inv_owner) && owner_fields.len == args.len {
+        let fm = Map[String, SymVal].build { mb =>
+          let mut i = 0
+          while i < owner_fields.len {
+            ignore(mb.insert(owner_fields[i].0, get_arg(i)))
+            i = i + 1
+          }
+        }
+        return PathState(map_put(st.env, dst, .SObj(own, fm)), st.decls, st.asserts)
+      },
+      .None => unit
+    }
+  } else if op_tag == "Copy" && op_fields.len >= 1 {
+    match (j.as_arr(op_fields[0]), get_arg(0)) {
+      (.Some(upd_names), .SObj(own, base_flds)) => {
+        let mut fm = base_flds
+        let mut i = 0
+        while i < upd_names.len {
+          match j.as_str(upd_names[i]) {
+            .Some(fname) => fm = smap_put(fm, fname, get_arg(i + 1)),
+            .None => unit
+          }
+          i = i + 1
+        }
+        return PathState(map_put(st.env, dst, .SObj(own, fm)), st.decls, st.asserts)
+      },
+      _ => unit
+    }
+  } else if op_tag == "FieldSet" && op_fields.len >= 1 {
+    match (j.as_str(op_fields[0]), get_arg(0)) {
+      (.Some(fname), .SObj(own, base_flds)) => {
+        let fm = smap_put(base_flds, fname, get_arg(1))
+        let updated_env = map_put(st.env, args[0], .SObj(own, fm))
+        return PathState(map_put(updated_env, dst, .SUnknown("unit")), st.decls, st.asserts)
+      },
+      _ => unit
+    }
+  }
+
+  let (fv, d2, a2) = fresh_for_ty(ctr, ty_node, owner_key, owner_fields, inv, st.decls, st.asserts)
+  PathState(map_put(st.env, dst, fv), d2, a2)
+}
+
+fn check_site_fields(z3_bin: String, fields: Map[String, SymVal], inv: dsl.InvariantSpec,
+    st: PathState) -> SiteStatus / IO {
+  match compile_inv_expr(inv.inv_predicate, fields) {
+    .Err(reason) => .Unknown(reason),
+    .Ok(sym_pred) => match sym_as_bool(sym_pred) {
+      .Err(reason) => .Unknown(reason),
+      .Ok(pred_smt) => {
+        let script = List[String].build { out =>
+          out.push("(set-logic QF_BV)")
+          st.decls.for_each(d => out.push(d))
+          st.asserts.for_each(a => out.push("(assert ${a})"))
+          out.push("(assert (not ${pred_smt}))")
+          out.push("(check-sat)")
+          out.push("(get-model)")
+        }.join("\n")
+        run_z3(z3_bin, script)
+      }
+    }
+  }
+}
+
+fn bind_edge_params(edge: j.Json, blk: j.Json, st: PathState) -> PathState / {} {
+  let e_args: List[j.Json] = match j.obj_arr(edge, "args") { .Some(xs) => xs, .None => [] }
+  let b_params: List[j.Json] = match j.obj_arr(blk, "params") { .Some(xs) => xs, .None => [] }
+  let mut env = st.env
+  let mut i = 0
+  while i < e_args.len && i < b_params.len {
+    match (j.as_int(e_args[i]), j.as_arr(b_params[i])) {
+      (.Some(src_id), .Some(pair)) => if pair.len >= 1 {
+        match j.as_int(pair[0]) {
+          .Some(dst_id) => {
+            let v = match st.env.get(src_id) { .Some(sv) => sv, .None => SymVal.SUnknown("edge arg r${src_id}") }
+            env = map_put(env, dst_id, v)
+          },
+          .None => unit
+        }
+      },
+      _ => unit
+    }
+    i = i + 1
+  }
+  PathState(env, st.decls, st.asserts)
+}
+
+fn merge_status(a: SiteStatus, b: SiteStatus) -> SiteStatus / {} = match (a, b) {
+  (.Violated(m), _) => .Violated(m),
+  (_, .Violated(m)) => .Violated(m),
+  (.Unknown(r), _) => .Unknown(r),
+  (_, .Unknown(r)) => .Unknown(r),
+  (.Proved, .Proved) => .Proved
+}
+
+fn int_list_contains(xs: List[Int], target: Int) -> Bool / {} {
+  let mut i = 0
+  while i < xs.len {
+    if xs[i] == target { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn append_int(xs: List[Int], v: Int) -> List[Int] / {} = List[Int].build { b =>
+  xs.for_each(x => b.push(x))
+  b.push(v)
+}
+
+fn verify_site_paths(
+  z3_bin: String,
+  ctr: SymCounter,
+  blk_map: Map[Int, j.Json],
+  cur_label: Int,
+  st_in: PathState,
+  target_block: Int,
+  target_dst: Int,
+  site_op: String,
+  owner_key: String,
+  owner_fields: List[(String, String)],
+  inv: dsl.InvariantSpec,
+  depth: Int,
+  visited_blocks: List[Int]
+) -> SiteStatus / {IO, Mut} {
+  if depth > 32 {
+    return .Unknown("CFG path depth exceeded bound 32 before reaching site")
+  }
+  let blk = match blk_map.get(cur_label) {
+    .Some(b) => b,
+    .None => return .Unknown("missing block ${cur_label}")
+  }
+  let code: List[j.Json] = match j.obj_arr(blk, "code") { .Some(xs) => xs, .None => [] }
+  let mut st = st_in
+  let mut i = 0
+  while i < code.len {
+    let ins = code[i]
+    let dst = match j.obj_int(ins, "dst") { .Some(d) => d, .None => -1 }
+    if cur_label == target_block && dst == target_dst {
+      // Evaluate the site instruction and verify the invariant on the resulting nominal fields
+      let next_st = eval_instr(ctr, ins, st, owner_key, owner_fields, inv)
+      if site_op == "FieldSet" {
+        let args: List[j.Json] = match j.obj_arr(ins, "args") { .Some(xs) => xs, .None => [] }
+        let recv_id = if args.len > 0 { match j.as_int(args[0]) { .Some(id) => id, .None => -1 } } else { -1 }
+        return match next_st.env.get(recv_id) {
+          .Some(.SObj(_, flds)) => check_site_fields(z3_bin, flds, inv, next_st),
+          _ => .Unknown("FieldSet receiver is not a tracked nominal of '${inv.inv_owner}'")
+        }
+      } else {
+        return match next_st.env.get(dst) {
+          .Some(.SObj(_, flds)) => check_site_fields(z3_bin, flds, inv, next_st),
+          _ => .Unknown("site op '${site_op}' did not yield tracked nominal fields for '${inv.inv_owner}'")
+        }
+      }
+    }
+    st = eval_instr(ctr, ins, st, owner_key, owner_fields, inv)
+    i = i + 1
+  }
+
+  let next_vis = append_int(visited_blocks, cur_label)
+  let term = match j.obj_get(blk, "term") { .Some(t) => t, .None => j.Json.Null }
+  let ttag = match j.obj_str(term, "tag") { .Some(t) => t, .None => "" }
+  let tfs: List[j.Json] = match j.obj_arr(term, "fields") { .Some(fs) => fs, .None => [] }
+
+  if ttag == "Goto" && tfs.len >= 1 {
+    let edge = tfs[0]
+    let lbl = match j.obj_int(edge, "label") { .Some(l) => l, .None => return .Proved }
+    if int_list_contains(next_vis, lbl) {
+      return if lbl == target_block { .Unknown("cyclic CFG path to target block ${lbl}") } else { .Proved }
+    }
+    match blk_map.get(lbl) {
+      .Some(next_blk) => {
+        let next_st = bind_edge_params(edge, next_blk, st)
+        return verify_site_paths(z3_bin, ctr, blk_map, lbl, next_st, target_block, target_dst,
+          site_op, owner_key, owner_fields, inv, depth + 1, next_vis)
+      },
+      .None => return .Proved
+    }
+  } else if ttag == "Branch" && tfs.len >= 3 {
+    let cond_id = match j.as_int(tfs[0]) { .Some(id) => id, .None => -1 }
+    let yes_edge = tfs[1]
+    let no_edge = tfs[2]
+    let cond_sym = match st.env.get(cond_id) {
+      .Some(v) => sym_as_bool(v),
+      .None => .Err("unbound branch condition r${cond_id}")
+    }
+    let mut acc: SiteStatus = .Proved
+    // Yes branch
+    match j.obj_int(yes_edge, "label") {
+      .Some(lbl) => if !int_list_contains(next_vis, lbl) {
+        match blk_map.get(lbl) {
+          .Some(next_blk) => {
+            let st_y = match cond_sym {
+              .Ok(ce) => PathState(st.env, st.decls, append_str(st.asserts, ce)),
+              .Err(_) => st
+            }
+            let r_y = verify_site_paths(z3_bin, ctr, blk_map, lbl, bind_edge_params(yes_edge, next_blk, st_y),
+              target_block, target_dst, site_op, owner_key, owner_fields, inv, depth + 1, next_vis)
+            acc = merge_status(acc, r_y)
+          },
+          .None => unit
+        }
+      } else if lbl == target_block {
+        acc = merge_status(acc, .Unknown("cyclic CFG path to target block ${lbl}"))
+      },
+      .None => unit
+    }
+    match acc { .Violated(_) => return acc, _ => unit }
+    // No branch
+    match j.obj_int(no_edge, "label") {
+      .Some(lbl) => if !int_list_contains(next_vis, lbl) {
+        match blk_map.get(lbl) {
+          .Some(next_blk) => {
+            let st_n = match cond_sym {
+              .Ok(ce) => PathState(st.env, st.decls, append_str(st.asserts, "(not ${ce})")),
+              .Err(_) => st
+            }
+            let r_n = verify_site_paths(z3_bin, ctr, blk_map, lbl, bind_edge_params(no_edge, next_blk, st_n),
+              target_block, target_dst, site_op, owner_key, owner_fields, inv, depth + 1, next_vis)
+            acc = merge_status(acc, r_n)
+          },
+          .None => unit
+        }
+      } else if lbl == target_block {
+        acc = merge_status(acc, .Unknown("cyclic CFG path to target block ${lbl}"))
+      },
+      .None => unit
+    }
+    return acc
+  } else if ttag == "SwitchTag" && tfs.len >= 3 {
+    let mut acc: SiteStatus = .Proved
+    match j.as_arr(tfs[1]) {
+      .Some(cases) => {
+        let mut ci = 0
+        while ci < cases.len {
+          match j.as_arr(cases[ci]) {
+            .Some(pair) => if pair.len >= 2 {
+              let edge = pair[1]
+              match j.obj_int(edge, "label") {
+                .Some(lbl) => if !int_list_contains(next_vis, lbl) {
+                  match blk_map.get(lbl) {
+                    .Some(next_blk) => {
+                      let r = verify_site_paths(z3_bin, ctr, blk_map, lbl, bind_edge_params(edge, next_blk, st),
+                        target_block, target_dst, site_op, owner_key, owner_fields, inv, depth + 1, next_vis)
+                      acc = merge_status(acc, r)
+                    },
+                    .None => unit
+                  }
+                },
+                .None => unit
+              }
+            },
+            .None => unit
+          }
+          ci = ci + 1
+        }
+      },
+      .None => unit
+    }
+    let fb = tfs[2]
+    match j.obj_int(fb, "label") {
+      .Some(lbl) => if !int_list_contains(next_vis, lbl) {
+        match blk_map.get(lbl) {
+          .Some(next_blk) => {
+            let r = verify_site_paths(z3_bin, ctr, blk_map, lbl, bind_edge_params(fb, next_blk, st),
+              target_block, target_dst, site_op, owner_key, owner_fields, inv, depth + 1, next_vis)
+            acc = merge_status(acc, r)
+          },
+          .None => unit
+        }
+      },
+      .None => unit
+    }
+    return acc
+  }
+  .Proved
+}
+
+fn verify_one_site(z3_bin: String, func_json: j.Json, site_op: String, target_block: Int, target_dst: Int,
+    owner_key: String, owner_fields: List[(String, String)], inv: dsl.InvariantSpec) -> SiteStatus / {IO, Mut} {
+  let entry = match j.obj_int(func_json, "entry") { .Some(e) => e, .None => return .Unknown("missing entry block") }
+  let blocks = match j.obj_arr(func_json, "blocks") { .Some(bs) => bs, .None => return .Unknown("missing blocks") }
+  let blk_map = Map[Int, j.Json].build { mb =>
+    let mut i = 0
+    while i < blocks.len {
+      match j.obj_int(blocks[i], "label") {
+        .Some(lbl) => ignore(mb.insert(lbl, blocks[i])),
+        .None => unit
+      }
+      i = i + 1
+    }
+  }
+  let entry_blk = match blk_map.get(entry) {
+    .Some(b) => b,
+    .None => return .Unknown("entry block ${entry} missing")
+  }
+  let ctr = SymCounter(0)
+  let mut env = Map[Int, SymVal].build { _ => unit }
+  let mut decls: List[String] = []
+  let mut asserts: List[String] = []
+  match j.obj_arr(entry_blk, "params") {
+    .Some(ps) => {
+      let mut i = 0
+      while i < ps.len {
+        match j.as_arr(ps[i]) {
+          .Some(pair) => if pair.len >= 2 {
+            match j.as_int(pair[0]) {
+              .Some(pid) => {
+                let (sv, d2, a2) = fresh_for_ty(ctr, pair[1], owner_key, owner_fields, inv, decls, asserts)
+                env = map_put(env, pid, sv)
+                decls = d2
+                asserts = a2
+              },
+              .None => unit
+            }
+          },
+          .None => unit
+        }
+        i = i + 1
+      }
+    },
+    .None => unit
+  }
+  verify_site_paths(z3_bin, ctr, blk_map, entry, PathState(env, decls, asserts),
+    target_block, target_dst, site_op, owner_key, owner_fields, inv, 0, [])
+}
+
+pub fn verify_invariants(spec: dsl.ContractSpec, api_json_text: String,
+    ir_json_text: String) -> Result[InvariantReport, String] / {IO, Mut} {
+  let api_root = j.parse(api_json_text)?
+  let ir_root = j.parse(ir_json_text)?
+
+  match j.obj_str(api_root, "schema") {
+    .Some("keel.api.v1") => unit,
+    _ => return .Err("expected keel.api.v1 API JSON")
+  }
+  match j.obj_str(ir_root, "schema") {
+    .Some("keel.ir.v1") => unit,
+    _ => return .Err("expected keel.ir.v1 IR JSON")
+  }
+  // Fail closed: never verify legal-representation invariants over unchecked IR
+  match j.obj_str(ir_root, "ir_status") {
+    .Some("verified") => unit,
+    .Some(other) => return .Err("refusing to verify invariants on non-verified IR (ir_status='${other}')"),
+    .None => return .Err("missing ir_status in keel.ir.v1 JSON")
+  }
+
+  let z3_bin = find_z3()?
+
+  // Index schemas and functions from keel.ir.v1
+  let schema_fields = MutMap[String, List[(String, String)]].new()
+  match j.obj_arr(ir_root, "schemas") {
+    .Some(ss) => {
+      let mut i = 0
+      while i < ss.len {
+        match j.as_arr(ss[i]) {
+          .Some(pair) => if pair.len >= 2 {
+            match j.as_str(pair[0]) {
+              .Some(k) => ignore(schema_fields.insert(k, parse_schema_fields(pair[1]))),
+              .None => unit
+            }
+          },
+          .None => unit
+        }
+        i = i + 1
+      }
+    },
+    .None => unit
+  }
+
+  let fn_map = MutMap[String, j.Json].new()
+  match j.obj_arr(ir_root, "functions") {
+    .Some(fs) => {
+      let mut i = 0
+      while i < fs.len {
+        match j.obj_str(fs[i], "name") {
+          .Some(n) => ignore(fn_map.insert(n, fs[i])),
+          .None => unit
+        }
+        i = i + 1
+      }
+    },
+    .None => unit
+  }
+
+  let owner_sites = match j.obj_arr(api_root, "owner_sites") {
+    .Some(xs) => xs,
+    .None => return .Err("missing owner_sites array in keel.api.v1 JSON")
+  }
+
+  let results = MutList[SiteResult].new()
+  let mut proved = 0
+  let mut violated = 0
+  let mut unknown = 0
+
+  let mut mi = 0
+  while mi < spec.cs_modules.len {
+    let mc = spec.cs_modules[mi]
+    let mut ii = 0
+    while ii < mc.mc_invariants.len {
+      let inv = mc.mc_invariants[ii]
+      let mut si = 0
+      let mut matched_any = false
+      while si < owner_sites.len {
+        let site = owner_sites[si]
+        let site_owner = match j.obj_str(site, "owner") { .Some(o) => o, .None => "" }
+        if owner_matches(site_owner, inv.inv_owner) {
+          matched_any = true
+          let sop = match j.obj_str(site, "op") { .Some(o) => o, .None => "" }
+          let sfn = match j.obj_str(site, "func") { .Some(f) => f, .None => "" }
+          let sblk = match j.obj_int(site, "block") { .Some(b) => b, .None => -1 }
+          let sdst = match j.obj_int(site, "dst") { .Some(d) => d, .None => -1 }
+          let fields: List[(String, String)] = match schema_fields.get(site_owner) { .Some(fs) => fs, .None => [] }
+          let status = match fn_map.get(sfn) {
+            .None => SiteStatus.Unknown("owning function '${sfn}' not found in keel.ir.v1"),
+            .Some(fn_json) => verify_one_site(z3_bin, fn_json, sop, sblk, sdst, site_owner, fields, inv)
+          }
+          match status {
+            .Proved => proved = proved + 1,
+            .Violated(_) => violated = violated + 1,
+            .Unknown(_) => unknown = unknown + 1
+          }
+          results.push(SiteResult(site_owner, inv.inv_name, sop, sfn, sblk, sdst, status))
+        }
+        si = si + 1
+      }
+      if !matched_any {
+        unknown = unknown + 1
+        results.push(SiteResult(inv.inv_owner, inv.inv_name, "<none>", "<none>", -1, -1,
+          .Unknown("no owner_sites found for nominal '${inv.inv_owner}'")))
+      }
+      ii = ii + 1
+    }
+    mi = mi + 1
+  }
+
+  let all = results.snapshot()
+  .Ok(InvariantReport(violated == 0 && unknown == 0, all, proved, violated, unknown))
+}
+
+/* ============================================================================
+ * Optional Untrusted Proof-Hint Export (keel.opt_hints.v1)
+ * ============================================================================ */
+
+pub fn export_opt_hints_json(r: InvariantReport) -> String / {} {
+  let hints = List[j.Json].build { out =>
+    let mut i = 0
+    while i < r.sites.len {
+      let s = r.sites[i]
+      match s.sr_status {
+        .Proved => out.push(j.obj([
+          ("owner", j.Json.Str(s.sr_owner)),
+          ("invariant", j.Json.Str(s.sr_invariant)),
+          ("op", j.Json.Str(s.sr_op)),
+          ("func", j.Json.Str(s.sr_func)),
+          ("block", j.Json.Int(s.sr_block)),
+          ("dst", j.Json.Int(s.sr_dst)),
+          ("trusted", j.Json.Bool(false))
+        ])),
+        _ => unit
+      }
+      i = i + 1
+    }
+  }
+  j.stringify(j.obj([
+    ("schema", j.Json.Str("keel.opt_hints.v1")),
+    ("trusted", j.Json.Bool(false)),
+    ("hints", j.arr(hints))
+  ]))
+}
+
+pub fn format_invariant_report(r: InvariantReport) -> String / {} {
+  let header = if r.ok {
+    "[OK] keel_contract invariant verification proved ${r.proved_count} owner site(s)"
+  } else {
+    "[FAIL] keel_contract invariant verification: ${r.proved_count} proved, ${r.violated_count} violated, ${r.unknown_count} unknown"
+  }
+  let lines = List[String].build { out =>
+    out.push(header)
+    let mut i = 0
+    while i < r.sites.len {
+      let s = r.sites[i]
+      match s.sr_status {
+        .Proved => out.push("  [PROVED] ${s.sr_invariant} @ ${s.sr_op} in ${s.sr_func} (bb${s.sr_block}:r${s.sr_dst})"),
+        .Violated(m) => out.push("  [VIOLATED] ${s.sr_invariant} @ ${s.sr_op} in ${s.sr_func} (bb${s.sr_block}:r${s.sr_dst}): ${m}"),
+        .Unknown(reason) => out.push("  [UNKNOWN] ${s.sr_invariant} @ ${s.sr_op} in ${s.sr_func} (bb${s.sr_block}:r${s.sr_dst}): ${reason}")
+      }
+      i = i + 1
+    }
+  }
+  lines.join("\n")
+}

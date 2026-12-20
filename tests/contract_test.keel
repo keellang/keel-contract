@@ -1,0 +1,398 @@
+module contract_test
+
+import package std
+import package keel_contract as kc
+
+fn has_code(vs: List[kc.api_check.Violation], code: String) -> Bool / {} {
+  let mut i = 0
+  while i < vs.len {
+    if vs[i].v_code == code { return true }
+    i = i + 1
+  }
+  false
+}
+
+fn sample_api_json() -> String / {} = """
+{
+  "schema": "keel.api.v1",
+  "entry_mode": "eval",
+  "entry_name": "main",
+  "modules": [
+    {
+      "package": "vault",
+      "version": "0.1.0",
+      "module": "auth",
+      "pub_sig_digest": "deadbeef",
+      "internal_sig_digest": "cafebabe",
+      "public_api": {
+        "nominals": [
+          {
+            "key": "#symbol:5:vault5:0.1.04:auth5:Email",
+            "identity": {"key": "#symbol:5:vault5:0.1.04:auth5:Email", "package": "vault", "version": "0.1.0", "module": "auth", "name": "Email"},
+            "name": "Email",
+            "kind": "record",
+            "opaque": true,
+            "is_data": true,
+            "is_sendable": true,
+            "structural_eq": true,
+            "tparams": [],
+            "conforms": [],
+            "fields": null,
+            "cases": null,
+            "methods": []
+          },
+          {
+            "key": "#symbol:5:vault5:0.1.04:auth7:Session",
+            "identity": {"key": "#symbol:5:vault5:0.1.04:auth7:Session", "package": "vault", "version": "0.1.0", "module": "auth", "name": "Session"},
+            "name": "Session",
+            "kind": "class",
+            "opaque": true,
+            "is_data": false,
+            "is_sendable": false,
+            "structural_eq": false,
+            "tparams": [],
+            "conforms": [],
+            "fields": null,
+            "cases": null,
+            "methods": []
+          }
+        ],
+        "interfaces": [],
+        "witnesses": [],
+        "extensions": [],
+        "constraints": [],
+        "functions": [
+          {
+            "key": "#symbol:5:vault5:0.1.04:auth11:parse_email",
+            "name": "parse_email",
+            "unsafe": false,
+            "has_self": false,
+            "tparams": [],
+            "params": [
+              {"kind": "val", "name": "raw", "type": "String", "type_ast": {"mode": "val", "type": {"kind": "prim", "name": "String"}}}
+            ],
+            "ret": "Result[Email, String]",
+            "ret_ast": {
+              "kind": "builtin",
+              "name": "Result",
+              "args": [
+                {"kind": "nominal", "key": "#symbol:5:vault5:0.1.04:auth5:Email", "package": "vault", "version": "0.1.0", "module": "auth", "name": "Email", "args": []},
+                {"kind": "prim", "name": "String"}
+              ]
+            },
+            "where": [],
+            "effects": [],
+            "key_params": []
+          }
+        ],
+        "consts": [
+          {"key": "#symbol:5:vault5:0.1.04:auth7:MAX_LEN", "name": "MAX_LEN", "type": "Int", "type_ast": {"kind": "prim", "name": "Int"}}
+        ],
+        "submodules": []
+      },
+      "unsafe_inventory": [],
+      "call_graph": []
+    }
+  ],
+  "owner_sites": [],
+  "impl_digests": [],
+  "opt_verification": {"enabled": false, "verified": false, "loop_bound": null, "results": []}
+}
+"""
+
+fn test_json_parser_and_dsl() -> Unit / {} {
+  match kc.json.parse("{\"k\":\"hi\\n\",\"n\":-9223372036854775808,\"b\":true,\"a\":[1,2]}") {
+    .Ok(v) => {
+      std.test.assert_eq(kc.json.obj_str(v, "k"), .Some("hi\n"))
+      std.test.assert_eq(kc.json.obj_bool(v, "b"), .Some(true))
+      let min_i64 = (-9223372036854775807) - 1
+      std.test.assert_eq(kc.json.obj_int(v, "n"), .Some(min_i64))
+    },
+    .Err(e) => std.test.fail("json parse failed: ${e}")
+  }
+  match kc.json.parse("{\"a\":1} trailing") {
+    .Err(_) => unit,
+    .Ok(_) => std.test.fail("expected trailing garbage rejection")
+  }
+}
+
+fn test_layer1_api_contract_pass() -> Unit / Mut {
+  let spec = kc.dsl.contract("vault") { c =>
+    c.module_contract("auth") { m =>
+      m.opaque_record("Email", true, true, true)
+      m.opaque_class("Session")
+      m.func("parse_email",
+        [kc.dsl.ty_string()],
+        kc.dsl.ty_result(kc.dsl.ty_nominal_in("vault", "auth", "Email"), kc.dsl.ty_string()),
+        [])
+      m.const_export("MAX_LEN", kc.dsl.ty_int())
+      m.closed_surface()
+      m.dirty_boundary(["parse_email"], [])
+      m.unsafe_budget(0, [], true)
+    }
+  }
+  match kc.verify_api_json(spec, sample_api_json()) {
+    .Err(e) => std.test.fail("verify_api_json errored: ${e}"),
+    .Ok(rep) => {
+      std.test.assert(rep.ok, "expected ok report")
+      std.test.assert_eq(rep.violations.len, 0)
+      std.test.assert_eq(rep.checked_nominals, 2)
+      std.test.assert_eq(rep.checked_fns, 1)
+      std.test.assert_eq(rep.checked_consts, 1)
+    }
+  }
+}
+
+fn test_layer1_api_contract_violations() -> Unit / Mut {
+  // 1. Capability / opaque / closed-surface / dirty-boundary / unsafe reachability violations
+  let bad_api = """
+  {
+    "schema": "keel.api.v1",
+    "entry_mode": "eval",
+    "entry_name": "main",
+    "modules": [
+      {
+        "package": "vault",
+        "version": "0.1.0",
+        "module": "auth",
+        "pub_sig_digest": "a",
+        "internal_sig_digest": "b",
+        "public_api": {
+          "nominals": [
+            {
+              "key": "#symbol:5:vault5:0.1.04:auth5:Email",
+              "name": "Email",
+              "kind": "record",
+              "opaque": false,
+              "is_data": true,
+              "is_sendable": true,
+              "structural_eq": true,
+              "tparams": [], "conforms": [], "fields": [], "cases": null, "methods": []
+            }
+          ],
+          "interfaces": [], "witnesses": [], "extensions": [], "constraints": [],
+          "functions": [
+            {
+              "key": "#symbol:5:vault5:0.1.04:auth6:bypass",
+              "name": "bypass",
+              "unsafe": false,
+              "has_self": false,
+              "tparams": [],
+              "params": [{"kind": "val", "name": "raw", "type": "String", "type_ast": {"mode": "val", "type": {"kind": "prim", "name": "String"}}}],
+              "ret": "Int",
+              "ret_ast": {"kind": "prim", "name": "Int"},
+              "where": [],
+              "effects": ["IO"],
+              "key_params": []
+            }
+          ],
+          "consts": [],
+          "submodules": []
+        },
+        "unsafe_inventory": [
+          {"kind": "unsafe_block", "owner": "#symbol:5:vault5:0.1.04:auth11:unsafe_sink", "target": null, "at": {"source": "auth.keel", "start": 0, "stop": 1, "line": 1, "col": 1}}
+        ],
+        "call_graph": [
+          {"src": "#symbol:5:vault5:0.1.04:auth6:bypass", "dst": "#symbol:5:vault5:0.1.04:auth6:helper", "kind": "direct", "unknown_reachability": false, "at": {"source": "auth.keel", "start": 0, "stop": 1, "line": 1, "col": 1}},
+          {"src": "#symbol:5:vault5:0.1.04:auth6:helper", "dst": "#symbol:5:vault5:0.1.04:auth11:unsafe_sink", "kind": "direct", "unknown_reachability": false, "at": {"source": "auth.keel", "start": 0, "stop": 1, "line": 1, "col": 1}},
+          {"src": "#symbol:5:vault5:0.1.04:auth6:helper", "dst": null, "kind": "indirect", "unknown_reachability": true, "at": {"source": "auth.keel", "start": 0, "stop": 1, "line": 1, "col": 1}}
+        ]
+      }
+    ],
+    "owner_sites": [],
+    "impl_digests": [],
+    "opt_verification": {"enabled": false, "verified": false, "loop_bound": null, "results": []}
+  }
+  """
+  let spec = kc.dsl.contract("vault") { c =>
+    c.module_contract("auth") { m =>
+      m.opaque_record("Email", true, true, true)
+      m.func("bypass", [kc.dsl.ty_string()], kc.dsl.ty_int(), [])
+      m.dirty_boundary([], [])
+      m.unsafe_budget(0, [], true)
+    }
+  }
+  match kc.verify_api_json(spec, bad_api) {
+    .Err(e) => std.test.fail("unexpected parse error: ${e}"),
+    .Ok(rep) => {
+      std.test.assert(!rep.ok, "expected failure report")
+      std.test.assert(has_code(rep.violations, "E_CONTRACT_OPAQUE"), "missing E_CONTRACT_OPAQUE")
+      std.test.assert(has_code(rep.violations, "E_CONTRACT_EFFECT_BOUND"), "missing E_CONTRACT_EFFECT_BOUND")
+      std.test.assert(has_code(rep.violations, "E_CONTRACT_DIRTY_BOUNDARY"), "missing E_CONTRACT_DIRTY_BOUNDARY")
+      std.test.assert(has_code(rep.violations, "E_CONTRACT_UNSAFE_BUDGET"), "missing E_CONTRACT_UNSAFE_BUDGET")
+      std.test.assert(has_code(rep.violations, "E_CONTRACT_UNSAFE_REACHABLE"), "missing E_CONTRACT_UNSAFE_REACHABLE")
+      std.test.assert(has_code(rep.violations, "E_CONTRACT_UNKNOWN_REACHABILITY"), "missing E_CONTRACT_UNKNOWN_REACHABILITY")
+    }
+  }
+}
+
+fn test_layer2_z3_invariants_proved_and_falsified() -> Unit / {IO, Mut} {
+  // Synthetic verified IR with:
+  // 1) make_pos(n: Int): if n > 0 { Positive(n) }  -> Construct at bb1:r3 (PROVED)
+  // 2) inc_pos(p: Positive): p.copy(value = p.value + 1) -> Copy at bb0:r4 (PROVED inductively with checked-add no-overflow!)
+  // 3) bad_pos(n: Int): Positive(n) without guard -> Construct at bb0:r1 (VIOLATED with counterexample)
+  let api_good = """
+  {
+    "schema": "keel.api.v1",
+    "entry_mode": "eval",
+    "entry_name": "main",
+    "modules": [],
+    "owner_sites": [
+      {"owner": "#symbol:3:pkg5:0.1.03:mod8:Positive", "op": "Construct", "detail": null, "func": "make_pos", "block": 1, "dst": 3, "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 1, "col": 1}},
+      {"owner": "#symbol:3:pkg5:0.1.03:mod8:Positive", "op": "Copy", "detail": "value", "func": "inc_pos", "block": 0, "dst": 4, "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 2, "col": 1}}
+    ],
+    "impl_digests": [],
+    "opt_verification": {"enabled": false, "verified": false, "loop_bound": null, "results": []}
+  }
+  """
+  let ir_verified = """
+  {
+    "schema": "keel.ir.v1",
+    "ir_status": "verified",
+    "schemas": [
+      ["#symbol:3:pkg5:0.1.03:mod8:Positive", {"tag": "Record", "fields": [[{"field": "value", "mutable_field": false, "field_ty": {"tag": "TInt", "fields": []}}]]}]
+    ],
+    "consts": [],
+    "functions": [
+      {
+        "name": "make_pos",
+        "eff_params": [],
+        "params": [{"tag": "TInt", "fields": []}],
+        "ret": {"tag": "TNominal", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive", []]},
+        "declared": [],
+        "effects": [],
+        "entry": 0,
+        "self_tail": false,
+        "blocks": [
+          {
+            "label": 0,
+            "params": [[0, {"tag": "TInt", "fields": []}]],
+            "code": [
+              {"dst": 1, "ty": {"tag": "TInt", "fields": []}, "op": {"tag": "Lit", "fields": [{"tag": "LInt", "fields": ["0"]}]}, "args": [], "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 1, "col": 1}},
+              {"dst": 2, "ty": {"tag": "TBool", "fields": []}, "op": {"tag": "Binary", "fields": [">"]}, "args": [0, 1], "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 1, "col": 1}}
+            ],
+            "term": {"tag": "Branch", "fields": [2, {"label": 1, "args": []}, {"label": 2, "args": []}]}
+          },
+          {
+            "label": 1,
+            "params": [],
+            "code": [
+              {"dst": 3, "ty": {"tag": "TNominal", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive", []]}, "op": {"tag": "Construct", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive"]}, "args": [0], "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 1, "col": 1}}
+            ],
+            "term": {"tag": "Return", "fields": [3]}
+          },
+          {
+            "label": 2,
+            "params": [],
+            "code": [],
+            "term": {"tag": "Unreachable", "fields": []}
+          }
+        ]
+      },
+      {
+        "name": "inc_pos",
+        "eff_params": [],
+        "params": [{"tag": "TNominal", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive", []]}],
+        "ret": {"tag": "TNominal", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive", []]},
+        "declared": [],
+        "effects": [],
+        "entry": 0,
+        "self_tail": false,
+        "blocks": [
+          {
+            "label": 0,
+            "params": [[0, {"tag": "TNominal", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive", []]}]],
+            "code": [
+              {"dst": 1, "ty": {"tag": "TInt", "fields": []}, "op": {"tag": "FieldGet", "fields": ["value"]}, "args": [0], "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 2, "col": 1}},
+              {"dst": 2, "ty": {"tag": "TInt", "fields": []}, "op": {"tag": "Lit", "fields": [{"tag": "LInt", "fields": ["1"]}]}, "args": [], "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 2, "col": 1}},
+              {"dst": 3, "ty": {"tag": "TInt", "fields": []}, "op": {"tag": "Binary", "fields": ["+"]}, "args": [1, 2], "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 2, "col": 1}},
+              {"dst": 4, "ty": {"tag": "TNominal", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive", []]}, "op": {"tag": "Copy", "fields": [["value"]]}, "args": [0, 3], "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 2, "col": 1}}
+            ],
+            "term": {"tag": "Return", "fields": [4]}
+          }
+        ]
+      },
+      {
+        "name": "bad_pos",
+        "eff_params": [],
+        "params": [{"tag": "TInt", "fields": []}],
+        "ret": {"tag": "TNominal", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive", []]},
+        "declared": [],
+        "effects": [],
+        "entry": 0,
+        "self_tail": false,
+        "blocks": [
+          {
+            "label": 0,
+            "params": [[0, {"tag": "TInt", "fields": []}]],
+            "code": [
+              {"dst": 1, "ty": {"tag": "TNominal", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive", []]}, "op": {"tag": "Construct", "fields": ["#symbol:3:pkg5:0.1.03:mod8:Positive"]}, "args": [0], "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 3, "col": 1}}
+            ],
+            "term": {"tag": "Return", "fields": [1]}
+          }
+        ]
+      }
+    ],
+    "entry_name": "make_pos",
+    "entry_mode": {"tag": "EvalMode", "fields": []},
+    "cli_ret": null
+  }
+  """
+
+  let spec = kc.dsl.contract("pkg") { c =>
+    c.module_contract("mod") { m =>
+      m.invariant("Positive", "value_gt_zero", kc.dsl.gt(kc.dsl.field("value"), kc.dsl.lit_int(0)))
+    }
+  }
+
+  // Positive: both Construct (guarded) and Copy (inductive) proved unsat by live Z3
+  match kc.verify_invariants_json(spec, api_good, ir_verified) {
+    .Err(e) => std.test.fail("verify_invariants_json failed: ${e}"),
+    .Ok(rep) => {
+      std.test.assert(rep.ok, "expected ok report")
+      std.test.assert_eq(rep.proved_count, 2)
+      std.test.assert_eq(rep.violated_count, 0)
+      std.test.assert_eq(rep.unknown_count, 0)
+      let hints = kc.ir_verify.export_opt_hints_json(rep)
+      match kc.json.parse(hints) {
+        .Ok(hv) => {
+          std.test.assert_eq(kc.json.obj_str(hv, "schema"), .Some("keel.opt_hints.v1"))
+          std.test.assert_eq(kc.json.obj_bool(hv, "trusted"), .Some(false))
+        },
+        .Err(e) => std.test.fail("invalid opt_hints JSON: ${e}")
+      }
+    }
+  }
+
+  // Negative: unguarded bad_pos Construct must be falsified (sat + model)
+  let api_bad = """
+  {
+    "schema": "keel.api.v1",
+    "entry_mode": "eval",
+    "entry_name": "main",
+    "modules": [],
+    "owner_sites": [
+      {"owner": "#symbol:3:pkg5:0.1.03:mod8:Positive", "op": "Construct", "detail": null, "func": "bad_pos", "block": 0, "dst": 1, "at": {"source": "a.keel", "start": 0, "stop": 1, "line": 3, "col": 1}}
+    ],
+    "impl_digests": [],
+    "opt_verification": {"enabled": false, "verified": false, "loop_bound": null, "results": []}
+  }
+  """
+  match kc.verify_invariants_json(spec, api_bad, ir_verified) {
+    .Err(e) => std.test.fail("unexpected error on bad_pos: ${e}"),
+    .Ok(rep) => {
+      std.test.assert(!rep.ok, "expected failure report")
+      std.test.assert_eq(rep.violated_count, 1)
+      std.test.assert_eq(rep.proved_count, 0)
+    }
+  }
+
+  // Fail-closed: unchecked IR must be rejected before running Z3
+  let ir_unchecked = """
+  {"schema": "keel.ir.v1", "ir_status": "unchecked", "schemas": [], "consts": [], "functions": [], "entry_name": "main", "entry_mode": {"tag": "EvalMode", "fields": []}, "cli_ret": null}
+  """
+  match kc.verify_invariants_json(spec, api_good, ir_unchecked) {
+    .Err(_) => unit,
+    .Ok(_) => std.test.fail("expected fail-closed rejection of unchecked IR")
+  }
+}
